@@ -37,6 +37,7 @@ mod imp {
         pub context: RefCell<Option<Rc<UiContext>>>,
         pub video: RefCell<Option<crate::video::Video>>,
         pub preview: crate::preview::PreviewSlot,
+        pub preview_idle: RefCell<Option<glib::SourceId>>,
         pub syncing: Cell<bool>,
         pub dragging: Cell<bool>,
         pub was_paused: Cell<bool>,
@@ -79,6 +80,7 @@ mod imp {
             if let Some(source) = self.hide_ui.borrow_mut().take() { source.remove(); }
             if let Some(source) = self.single_click.borrow_mut().take() { source.remove(); }
             if let Some(source) = self.hold.borrow_mut().take() { source.remove(); }
+            if let Some(source) = self.preview_idle.borrow_mut().take() { source.remove(); }
             self.preview.borrow_mut().take();
             if let Some(video) = self.video.borrow_mut().take() { video.release(); }
             if let Some(context) = self.context.borrow_mut().take() { context.player.shutdown(); }
@@ -123,6 +125,9 @@ impl CineWindow {
             ("save-watch-history", "no"), ("osd-bar", "no"),
             ("screenshot-template", "cine_%n"),
         ].into_iter().map(|(k,v)|(k.into(),v.into())).collect();
+        // Bound memory hungry mpv defaults (150MiB forward + 50MiB back cache,
+        // unbounded decoder frame threading) without changing any feature.
+        let decoder_threads = std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4);
         options.extend([
             ("config-dir".into(),config), ("watch-history-path".into(),history),
             ("volume".into(),settings.int("volume").to_string()),
@@ -135,12 +140,19 @@ impl CineWindow {
             ("sub-back-color".into(),settings.string("subtitle-bg-color").to_string()),
             ("sub-border-style".into(),if settings.boolean("subtitle-bg") {"background-box"} else {"outline-and-shadow"}.into()),
             ("save-position-on-quit".into(),if settings.boolean("save-video-position") {"yes"} else {"no"}.into()),
+            ("demuxer-max-bytes".into(),"33554432".into()),
+            ("demuxer-max-back-bytes".into(),"16777216".into()),
+            ("vd-lavc-threads".into(),decoder_threads.to_string()),
         ]);
         if let Some(path) = screenshots { options.push(("screenshot-directory".into(),path.to_string_lossy().into_owned())); }
         crate::ensure_c_numeric_locale();
         let (player, events) = cine_mpv::Player::new(options)?;
         // All Rust windows share one serialized history writer.
         player.set("save-watch-history", "no");
+        // Re-apply after mpv.conf loading so the RAM caps hold regardless of config.
+        player.set("demuxer-max-bytes", "33554432");
+        player.set("demuxer-max-back-bytes", "16777216");
+        player.set("vd-lavc-threads", &decoder_threads.to_string());
         player.command(&["load-input-conf", &format!("memory://{}", include_str!("input.conf"))]);
         player.command(&["load-input-conf", &config_dir.join("input.conf").to_string_lossy()]);
         for option in ["vid", "aid", "volume", "sub-scale", "ab-loop-a", "ab-loop-b"] {
@@ -317,6 +329,7 @@ impl CineWindow {
         let weak=self.downgrade();
         hover.connect_motion(move|_,x,_|{
             let Some(win)=weak.upgrade()else{return};
+            if let Some(source)=win.imp().preview_idle.borrow_mut().take(){source.remove();}
             let Some(ctx)=win.context()else{return};
             let duration=ctx.value("duration").as_f64().unwrap_or(0.0);
             let width=win.imp().video_progress_scale.width().max(1) as f64;
@@ -336,7 +349,16 @@ impl CineWindow {
             if let Some(preview)=preview.as_ref(){preview.seek(time,x as i32);}
         });
         let weak=self.downgrade();
-        hover.connect_leave(move|_|{if let Some(win)=weak.upgrade(){if let Some(preview)=win.imp().preview.borrow().as_ref(){preview.hide();}}});
+        hover.connect_leave(move|_|{
+            let Some(win)=weak.upgrade()else{return};
+            if let Some(preview)=win.imp().preview.borrow().as_ref(){preview.hide();}
+            // Free the second mpv core after 10s idle; motion cancels this.
+            if let Some(source)=win.imp().preview_idle.borrow_mut().take(){source.remove();}
+            let weak2=win.downgrade();
+            *win.imp().preview_idle.borrow_mut()=Some(glib::timeout_add_local_once(std::time::Duration::from_secs(10),move||{
+                if let Some(win)=weak2.upgrade(){win.imp().preview.borrow_mut().take();}
+            }));
+        });
         imp.video_progress_scale.add_controller(hover);
         let click=gtk::GestureClick::new();
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
