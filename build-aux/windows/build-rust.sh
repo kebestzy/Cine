@@ -236,7 +236,7 @@ system_import() {
         cryptbase.dll|cryptnet.dll|cryptsp.dll|d2d1.dll|d3d9.dll|d3d11.dll|d3d12.dll|\
         d3dcompiler_47.dll|dbghelp.dll|dcomp.dll|devobj.dll|dinput8.dll|dnsapi.dll|\
         dsound.dll|dwmapi.dll|dwrite.dll|dxgi.dll|dxva2.dll|evr.dll|fwpuclnt.dll|\
-        gdi32.dll|gdi32full.dll|hid.dll|imm32.dll|iphlpapi.dll|kernel32.dll|\
+        gdi32.dll|gdi32full.dll|gdiplus.dll|hid.dll|imm32.dll|iphlpapi.dll|kernel32.dll|\
         kernelbase.dll|ksuser.dll|mf.dll|mfplat.dll|mfreadwrite.dll|mfuuid.dll|\
         mmdevapi.dll|mpr.dll|msacm32.dll|msasn1.dll|msimg32.dll|msvcrt.dll|\
         mswsock.dll|ncrypt.dll|netapi32.dll|normaliz.dll|ntdll.dll|ole32.dll|\
@@ -246,7 +246,7 @@ system_import() {
         urlmon.dll|user32.dll|userenv.dll|usp10.dll|uxtheme.dll|version.dll|\
         vfw32.dll|virtdisk.dll|wevtapi.dll|windowscodecs.dll|winhttp.dll|\
         wininet.dll|winmm.dll|winspool.drv|winsta.dll|wintrust.dll|wlanapi.dll|\
-        wldap32.dll|ws2_32.dll|wsock32.dll|wtsapi32.dll)
+        wldap32.dll|ws2_32.dll|wsock32.dll|wtsapi32.dll|xmllite.dll)
             [[ -f $SYSTEM_DIR/$name ]] ;;
         *) return 1 ;;
     esac
