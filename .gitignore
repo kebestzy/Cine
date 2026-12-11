@@ -7,6 +7,12 @@ repo
 .git
 .vscode
 /src/__pycache__
+
+# Rust frontend build output
+/rust/target/
+/build-rust/
+/build-rust-win/
+/build-rust-linux/
 io.github.diegopvlk.Cine.flatpak
 
 # Windows build output

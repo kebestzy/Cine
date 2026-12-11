@@ -1,0 +1,25 @@
+[package]
+name = "cine-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "cine-rs"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.10", features = ["v4_20"] }
+adw = { package = "libadwaita", version = "0.8", features = ["v1_8"] }
+serde_json.workspace = true
+async-channel.workspace = true
+cine-core = { path = "../cine-core" }
+cine-mpv = { path = "../cine-mpv" }
+gettext-rs = { version = "0.7", features = ["gettext-system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_System_Power"] }
+
+[target.'cfg(unix)'.dependencies]
+libloading = "0.8"

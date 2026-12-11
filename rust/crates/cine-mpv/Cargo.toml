@@ -1,0 +1,13 @@
+[package]
+name = "cine-mpv"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Worker-owned libmpv client and thread-bound OpenGL renderer for Cine"
+
+[dependencies]
+async-channel = "2"
+serde_json = "1"
+
+[build-dependencies]
+pkg-config = "0.3"

@@ -1,0 +1,223 @@
+name: Build Rust
+
+on:
+  push:
+    branches: [rust-rewrite]
+  workflow_dispatch:
+    inputs:
+      include_yt_dlp:
+        description: Bundle the official standalone yt-dlp.exe (record release and checksum)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows Rust (MSYS2 UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Compiler, standard library, linker and native libs all come from UCRT64.
+      # Blueprint's Python/GI are build dependencies and never copied to Cine/.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-blueprint-compiler
+            mingw-w64-ucrt-x86_64-mpv
+            mingw-w64-ucrt-x86_64-glib-networking
+            mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-icoutils
+            mingw-w64-ucrt-x86_64-iso-codes
+            mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      # Do not use the MSYS2 yt-dlp Python entry point. Record the exact release
+      # and SHA256 (verified against its official release's SHA2-256SUMS).
+      - name: Download optional standalone URL helper
+        if: github.event_name != 'workflow_dispatch' || inputs.include_yt_dlp
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'build-rust-win/downloads'
+          New-Item -ItemType Directory -Force $out, 'build-rust-win/metadata' | Out-Null
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'Cine-Rust-CI' }
+          $release = Invoke-RestMethod -Headers $headers https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
+          $release | ConvertTo-Json -Depth 20 | Set-Content build-rust-win/metadata/yt-dlp-release.json
+          foreach ($name in @('yt-dlp.exe', 'SHA2-256SUMS')) {
+            $asset = $release.assets | Where-Object name -CEQ $name
+            if (@($asset).Count -ne 1) { throw "Missing unique release asset: $name" }
+            Invoke-WebRequest $asset.browser_download_url -OutFile "$out/$name"
+          }
+          $checksumLine = @(Get-Content "$out/SHA2-256SUMS" | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?yt-dlp\.exe$' })
+          if ($checksumLine.Count -ne 1) { throw 'Official yt-dlp checksum is missing or ambiguous' }
+          $expected = ($checksumLine[0] -split '\s+')[0]
+          $actual = (Get-FileHash "$out/yt-dlp.exe" -Algorithm SHA256).Hash
+          if ($actual -ine $expected) { throw 'yt-dlp SHA256 mismatch' }
+          "$actual  yt-dlp.exe ($($release.tag_name))" | Set-Content build-rust-win/metadata/yt-dlp-sha256.txt
+          # The executable contains a frozen Python runtime internally; it has no
+          # external Python dependency. Streaming sites may separately need JS.
+          Invoke-WebRequest "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$($release.tag_name)/LICENSE" -OutFile "$out/yt-dlp-LICENSE"
+
+      - name: Build, test and assemble Rust bundle
+        run: bash build-aux/windows/build-rust.sh
+
+      - name: Smoke test relocated bundle with clean Windows environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Exercise spaces and Unicode, with the original staging tree hidden.
+          $relocated = Join-Path $env:RUNNER_TEMP 'Cine Rust smoke 日本語'
+          $hidden = 'build-rust-win/Cine-original'
+          Copy-Item build-rust-win/Cine $relocated -Recurse
+          Move-Item build-rust-win/Cine $hidden
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
+            foreach ($name in @('PYTHONPATH', 'PYTHONHOME', 'GI_TYPELIB_PATH', 'GIO_EXTRA_MODULES', 'GTK_PATH', 'FONTCONFIG_FILE', 'FONTCONFIG_PATH', 'GDK_PIXBUF_MODULE_FILE', 'GDK_PIXBUF_MODULEDIR', 'GSETTINGS_SCHEMA_DIR', 'XDG_DATA_DIRS')) {
+              Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            }
+            $env:CINE_SMOKE_TEST = '1'
+            $env:GSETTINGS_BACKEND = 'memory'
+            $env:XDG_CONFIG_HOME = Join-Path $relocated 'smoke-config'
+            $env:XDG_CACHE_HOME = Join-Path $relocated 'smoke-cache'
+            $env:G_DEBUG = 'fatal-criticals'
+            $env:GSK_RENDERER = 'cairo'
+            # The app contract: instantiate every template and exit with a status.
+            # Cairo is sufficient here; this is not an OpenGL playback assertion.
+            $p = Start-Process (Join-Path $relocated 'Cine.exe') -PassThru
+            if (-not $p.WaitForExit(60000)) {
+              & "$env:WINDIR\System32\taskkill.exe" /PID $p.Id /T /F
+              throw 'Rust template smoke test timed out'
+            }
+            if ($p.ExitCode -ne 0) { throw "Rust template smoke test failed: $($p.ExitCode)" }
+            $smokeLog = Join-Path $env:XDG_CONFIG_HOME 'cine/cine-rust.log'
+            if (-not (Test-Path $smokeLog) -or -not (Select-String -Quiet -SimpleMatch '[smoke] Rust window and all dialog templates constructed' $smokeLog)) {
+              throw 'App exited without confirming template construction; inspect startup logs'
+            }
+            if (Test-Path "$relocated/bin/yt-dlp.exe") {
+              & "$relocated/bin/yt-dlp.exe" --version
+              if ($LASTEXITCODE -ne 0) { throw 'Standalone yt-dlp failed without MSYS2 on PATH' }
+            }
+          } finally {
+            $env:PATH = $savedPath
+            $smokeLog = Join-Path $relocated 'smoke-config/cine/cine-rust.log'
+            if (Test-Path $smokeLog) { Copy-Item $smokeLog build-rust-win/metadata/ -Force }
+            Move-Item $hidden build-rust-win/Cine
+            Remove-Item $relocated -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build installer with existing Inno Setup script
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $iscc) { throw 'ISCC.exe not found on runner' }
+          & $iscc "/DMyAppVersion=$(Get-Content build-rust-win/Cine/VERSION)" build-rust-win/Cine.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+
+      - name: Archive portable bundle and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path build-rust-win/Cine/* -DestinationPath build-rust-win/Cine-Rust-Windows-x64.zip -CompressionLevel Optimal
+          Get-FileHash build-rust-win/Cine-Rust-Windows-x64.zip, build-rust-win/installer/*.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } |
+            Set-Content build-rust-win/SHA256SUMS
+
+      - name: Collect compiler, lock and startup diagnostics even on failure
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build-rust-win/metadata | Out-Null
+          if (Test-Path rust/Cargo.lock) { Copy-Item rust/Cargo.lock build-rust-win/Cargo.lock -Force }
+          foreach ($name in @('cine.log', 'cine-launcher.log')) {
+            $source = Join-Path $env:LOCALAPPDATA "Cine/$name"
+            if (Test-Path $source) { Copy-Item $source build-rust-win/metadata/ -Force }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cine-Rust-Windows-x64-build-metadata
+          path: |
+            build-rust-win/metadata/
+            build-rust-win/Cargo.lock
+            build-rust-win/rust-format.patch
+          if-no-files-found: warn
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cine-Rust-Windows-x64
+          path: |
+            build-rust-win/Cine-Rust-Windows-x64.zip
+            build-rust-win/installer/*.exe
+            build-rust-win/Cargo.lock
+            build-rust-win/rust-format.patch
+            build-rust-win/SHA256SUMS
+            build-rust-win/metadata/
+          if-no-files-found: error
+          retention-days: 30
+
+  linux-core:
+    # Ubuntu 24.04's libadwaita is too old for AdwShortcutsDialog (needs 1.8).
+    # Keep this honest: core/mpv build + tests, no full GTK app/runtime claim.
+    name: Linux core and mpv (no display)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native mpv development dependency
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libmpv-dev pkg-config
+      - name: Select stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - name: Compile and test core and mpv
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-rust-linux/metadata
+          { rustc -vV; cargo -V; pkg-config --modversion mpv; dpkg-query -W; } > build-rust-linux/metadata/toolchain.txt
+          cd rust
+          if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+          cp Cargo.lock ../build-rust-linux/Cargo.lock
+          cargo fmt --all 2>&1 | tee ../build-rust-linux/metadata/cargo-fmt.log
+          git diff --binary -- . > ../build-rust-linux/rust-format.patch
+          cargo test --locked -p cine-core -p cine-mpv 2>&1 | tee ../build-rust-linux/metadata/cargo-test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cine-Rust-Linux-core-build-metadata
+          path: build-rust-linux/
+          if-no-files-found: warn
+          retention-days: 30
