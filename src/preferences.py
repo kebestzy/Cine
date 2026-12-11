@@ -20,6 +20,7 @@
 import logging
 import re
 import subprocess
+import sys
 from gettext import gettext as _
 
 from gi.repository import Adw, Gdk, Gio, Gtk
@@ -34,6 +35,12 @@ def get_init_mpv_settings():
     # mpv.conf overrides these at startup
     sub_bg = settings.get_boolean("subtitle-bg")
     sub_bg_color = settings.get_string("subtitle-bg-color")
+    sub_font = settings.get_string("subtitle-font")
+
+    # "Adwaita Sans" does not exist on Windows; avoid a silent libass fallback.
+    if sys.platform == "win32" and sub_font.startswith("Adwaita Sans"):
+        sub_font = "Segoe UI Semibold"
+
     return {
         "save-position-on-quit": settings.get_boolean("save-video-position"),
         "volume": settings.get_int("volume"),
@@ -41,7 +48,7 @@ def get_init_mpv_settings():
         "slang": settings.get_string("subtitle-languages"),
         "sub-color": settings.get_string("subtitle-color"),
         "sub-scale": settings.get_double("subtitle-scale"),
-        "sub-font": settings.get_string("subtitle-font"),
+        "sub-font": sub_font,
         "sub-border-style": "background-box" if sub_bg else "outline-and-shadow",
         "sub-shadow-offset": 8 if sub_bg else 0.6,
         "sub-back-color": sub_bg_color if sub_bg else "#97000000",
@@ -242,6 +249,9 @@ class Preferences(Adw.Dialog):
                 w.thumb_area = None
 
     def _on_offload_changed(self, settings, key):
+        if getattr(self._win, "offload", None) is None:
+            return
+
         self._win.offload.set_enabled(
             Gtk.GraphicsOffloadEnabled.ENABLED
             if settings.get_boolean(key)
@@ -283,6 +293,10 @@ class Preferences(Adw.Dialog):
         self.sub_color_btn.set_rgba(self.sub_color)
 
     def _get_font_name(self, name: str, style: str) -> str | None:
+        if sys.platform == "win32":
+            # No fontconfig; libass and GTK resolve Windows family names directly.
+            return name
+
         try:
             res = subprocess.run(
                 ["fc-match", "--brief", f"{name}:style={style}"],
@@ -331,7 +345,7 @@ class Preferences(Adw.Dialog):
         dialog.choose_face(self._win, None, None, callback)
 
     def _on_font_reset(self, _button):
-        default_font = "Adwaita Sans SemiBold"
+        default_font = "Segoe UI Semibold" if sys.platform == "win32" else "Adwaita Sans SemiBold"
         settings.set_string("subtitle-font", default_font)
         self.font_label.set_label(default_font)
 

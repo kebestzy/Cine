@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+#
+# build.sh - assemble the portable Windows build of Cine.
+#
+# Runs inside an MSYS2 UCRT64 shell (local or GitHub Actions). Produces:
+#   build-win/Cine/            portable application folder
+#   build-win/cine.ico         icon for the installer / shortcuts
+#   build-win/Cine.iss         installer script (copied, paths resolved below)
+#
+# Nothing is installed on the machine that runs Cine: Python, GTK, libadwaita
+# and libmpv are bundled into build-win/Cine.
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+PREFIX="${MINGW_PREFIX:?run this inside an MSYS2 UCRT64 (or MINGW64) shell}"
+OUT="$ROOT/build-win"
+DIST="$OUT/Cine"
+
+echo "==> repo:    $ROOT"
+echo "==> prefix:  $PREFIX"
+
+rm -rf "$OUT"
+mkdir -p "$DIST"/{bin,lib,share/cine,share/locale,cine}
+
+VERSION=$(sed -n "s/^ *version: *'\([^']*\)'.*/\1/p" "$ROOT/meson.build" | head -n1)
+VERSION=${VERSION:-unknown}
+echo "$VERSION" > "$DIST/VERSION"
+echo "==> version: $VERSION"
+
+# ---------------------------------------------------------------- UI / assets
+echo "==> compiling blueprints"
+blueprint-compiler batch-compile "$ROOT/src" "$ROOT/src" "$ROOT"/src/*.blp
+
+echo "==> compiling gresource"
+glib-compile-resources \
+    --sourcedir="$ROOT/src" \
+    --target="$DIST/share/cine/cine.gresource" \
+    "$ROOT/src/cine.gresource.xml"
+
+echo "==> compiling settings schemas"
+mkdir -p "$DIST/share/glib-2.0/schemas"
+cp "$PREFIX"/share/glib-2.0/schemas/*.gschema.xml "$DIST/share/glib-2.0/schemas/"
+cp "$ROOT"/data/*.gschema.xml "$DIST/share/glib-2.0/schemas/"
+glib-compile-schemas --targetdir="$DIST/share/glib-2.0/schemas" "$DIST/share/glib-2.0/schemas"
+
+echo "==> compiling translations"
+for po in "$ROOT"/po/*.po; do
+    lang=$(basename "$po" .po)
+    mkdir -p "$DIST/share/locale/$lang/LC_MESSAGES"
+    msgfmt -o "$DIST/share/locale/$lang/LC_MESSAGES/cine.mo" "$po"
+done
+# iso-codes ships its own translations (used for language names).
+for mo in "$PREFIX"/share/locale/*/LC_MESSAGES/iso_639-2.mo; do
+    [ -e "$mo" ] || continue
+    lang=$(basename "$(dirname "$(dirname "$mo")")")
+    mkdir -p "$DIST/share/locale/$lang/LC_MESSAGES"
+    cp "$mo" "$DIST/share/locale/$lang/LC_MESSAGES/"
+done
+
+echo "==> bundling iso-codes data"
+mkdir -p "$DIST/share/iso-codes/json"
+cp "$PREFIX/share/iso-codes/json/iso_639-2.json" "$DIST/share/iso-codes/json/"
+
+echo "==> copying application sources"
+cp "$ROOT"/src/*.py "$DIST/cine/"
+cp -r "$ROOT"/src/shaders "$DIST/cine/"
+cp "$ROOT/build-aux/windows/cine_win.py" "$DIST/cine_win.py"
+
+# ------------------------------------------------------------- python runtime
+PYVER=$(python -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
+PYSTDLIB=$(python -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')
+echo "==> bundling python runtime ($PYVER)"
+
+cp -r "$PYSTDLIB" "$DIST/lib/$PYVER"
+cp "$PREFIX/bin/python.exe" "$PREFIX/bin/pythonw.exe" "$DIST/bin/"
+cp "$PREFIX"/bin/python3*.dll "$DIST/bin/"
+
+# Typelibs: Adw/Gtk4/Gdk4/Gio/... introspection data.
+cp -r "$PREFIX/lib/girepository-1.0" "$DIST/lib/"
+[ -d "$PREFIX/lib/gio/modules" ] && cp -r "$PREFIX/lib/gio/modules" "$DIST/lib/gio/" 2>/dev/null || true
+
+# Icons, GTK data, fonts config.
+cp -r "$PREFIX/share/icons" "$DIST/share/"
+[ -d "$PREFIX/share/gtk-4.0" ] && cp -r "$PREFIX/share/gtk-4.0" "$DIST/share/" || true
+[ -d "$PREFIX/etc/fonts" ] && { mkdir -p "$DIST/etc"; cp -r "$PREFIX/etc/fonts" "$DIST/etc/"; } || true
+
+# GdkPixbuf loaders (SVG covers our symbolic icons).
+cp -r "$PREFIX/lib/gdk-pixbuf-2.0" "$DIST/lib/"
+(
+    cd "$DIST"
+    GDK_PIXBUF_MODULEDIR="lib/gdk-pixbuf-2.0/2.10.0/loaders" \
+        gdk-pixbuf-query-loaders > "lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" || \
+        echo "WARNING: could not generate loaders.cache"
+)
+
+# ------------------------------------------------------------------- binaries
+echo "==> bundling libmpv and yt-dlp"
+cp "$PREFIX/bin/libmpv-2.dll" "$DIST/bin/"
+cp "$PREFIX/bin/yt-dlp.exe" "$DIST/bin/" 2>/dev/null || echo "WARNING: yt-dlp.exe not found"
+
+# ------------------------------------------------------------------ dll closure
+echo "==> collecting dependent DLLs"
+declare -A HAVE=()
+TODO=()
+
+seed() { [ -e "$1" ] && TODO+=("$1") || true; }
+
+seed "$PREFIX/bin/python.exe"
+seed "$PREFIX/bin/pythonw.exe"
+for f in "$PREFIX"/bin/python3*.dll; do seed "$f"; done
+for f in "$PREFIX"/bin/libmpv*.dll; do seed "$f"; done
+# GTK/Adw are dlopened via typelib metadata, so they are not in ldd of _gi.pyd.
+for f in "$PREFIX"/bin/libgtk-4*.dll "$PREFIX"/bin/libadwaita-1*.dll; do seed "$f"; done
+for f in "$PREFIX/lib/$PYVER"/site-packages/gi/*.pyd; do seed "$f"; done
+for f in "$PREFIX"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do seed "$f"; done
+
+while [ "${#TODO[@]}" -gt 0 ]; do
+    target="${TODO[0]}"
+    TODO=("${TODO[@]:1}")
+    while IFS= read -r line; do
+        dll=$(printf '%s' "$line" | sed -n 's|^.*=> \(.*\) (0x[0-9a-fA-F]*)$|\1|p')
+        case "$dll" in
+            "$PREFIX"/bin/*.dll) ;;
+            *) continue ;;
+        esac
+        base=$(basename "$dll")
+        [ -n "${HAVE[$base]:-}" ] && continue
+        HAVE[$base]=1
+        cp -n "$dll" "$DIST/bin/" 2>/dev/null || true
+        TODO+=("$dll")
+    done < <(ldd "$target" 2>/dev/null || true)
+done
+echo "    ${#HAVE[@]} DLLs from ldd closure + seeded GTK/Adw/pixbuf libs"
+
+# --------------------------------------------------------------------- launcher
+echo "==> building launcher"
+gcc -O2 -mwindows -o "$DIST/Cine.exe" "$ROOT/build-aux/windows/launcher.c" -lshell32 -luser32
+
+# ------------------------------------------------------------------------- icon
+echo "==> building icon"
+SVG="$ROOT/data/icons/hicolor/scalable/apps/io.github.diegopvlk.Cine.svg"
+TMPI=$(mktemp -d)
+for size in 16 24 32 48 64 128 256; do
+    rsvg-convert -w "$size" -h "$size" "$SVG" -o "$TMPI/$size.png"
+done
+icotool -c -o "$OUT/cine.ico" "$TMPI"/16.png "$TMPI"/24.png "$TMPI"/32.png \
+    "$TMPI"/48.png "$TMPI"/64.png "$TMPI"/128.png "$TMPI"/256.png
+rm -rf "$TMPI"
+
+cp "$ROOT/build-aux/windows/Cine.iss" "$OUT/Cine.iss"
+
+# ------------------------------------------------------------------- smoke test
+echo "==> smoke test (clean PATH, no MSYS2 leakage)"
+if ! PATH="$DIST/bin:/usr/bin" \
+    PYTHONPATH="$DIST" \
+    GI_TYPELIB_PATH="$DIST/lib/girepository-1.0" \
+    GSETTINGS_SCHEMA_DIR="$DIST/share/glib-2.0/schemas" \
+    GDK_PIXBUF_MODULEDIR="$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders" \
+    GDK_PIXBUF_MODULE_FILE="$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" \
+    "$DIST/bin/python.exe" -c "
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Gtk, Adw, Gio, GLib
+Gio.Resource.load(r'$DIST/share/cine/cine.gresource')._register()
+from cine import main, window, mpris, utils
+print('imports OK; Adw', Adw.MAJOR_VERSION, Adw.MINOR_VERSION)
+"; then
+    echo "SMOKE TEST FAILED - the bundle is missing DLLs/typelibs"
+    exit 1
+fi
+
+echo "==> done: $DIST"
+du -sh "$DIST" || true

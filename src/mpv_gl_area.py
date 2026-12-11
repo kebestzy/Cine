@@ -18,6 +18,7 @@
 
 import ctypes
 import logging
+import sys
 
 from gi.repository import GLib, Gtk
 
@@ -26,20 +27,47 @@ from .utils import get_display_param
 
 logger = logging.getLogger(__name__)
 
-LIBEGL = ctypes.CDLL("libEGL.so.1")
-egl_get_proc_address = LIBEGL.eglGetProcAddress
-egl_get_proc_address.restype = ctypes.c_void_p
-egl_get_proc_address.argtypes = [ctypes.c_char_p]
-
+# GL_FRAMEBUFFER_BINDING
 GL_FRAMEBUFFER_BINDING = 0x8CA6
-LIBGL = ctypes.CDLL("libGL.so.1")
-glGetIntegerv = LIBGL.glGetIntegerv
-glGetIntegerv.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
+
+if sys.platform == "win32":
+    # Windows has no EGL/GLX; use WGL. wglGetProcAddress only resolves extension
+    # (non 1.1) entry points, so fall back to the opengl32 export table.
+    _opengl32 = ctypes.WinDLL("opengl32.dll")
+
+    _wgl_get_proc_address = _opengl32.wglGetProcAddress
+    _wgl_get_proc_address.restype = ctypes.c_void_p
+    _wgl_get_proc_address.argtypes = [ctypes.c_char_p]
+
+    _gl_get_proc_address = _opengl32.GetProcAddress
+    _gl_get_proc_address.restype = ctypes.c_void_p
+    _gl_get_proc_address.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+
+    glGetIntegerv = _opengl32.glGetIntegerv
+    glGetIntegerv.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
+else:
+    LIBEGL = ctypes.CDLL("libEGL.so.1")
+    egl_get_proc_address = LIBEGL.eglGetProcAddress
+    egl_get_proc_address.restype = ctypes.c_void_p
+    egl_get_proc_address.argtypes = [ctypes.c_char_p]
+
+    LIBGL = ctypes.CDLL("libGL.so.1")
+    glGetIntegerv = LIBGL.glGetIntegerv
+    glGetIntegerv.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
 
 DISPLAY_PARAM = get_display_param()
 
 
 def _get_proc_address(_inst, name):
+    if isinstance(name, str):
+        name = name.encode()
+
+    if sys.platform == "win32":
+        addr = _wgl_get_proc_address(name)
+        if not addr:
+            addr = _gl_get_proc_address(_opengl32._handle, name)
+        return addr
+
     return egl_get_proc_address(name)
 
 

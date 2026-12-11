@@ -20,6 +20,7 @@
 import bisect
 import logging
 import os
+import sys
 from gettext import gettext as _
 from typing import cast
 from urllib.parse import urlparse
@@ -157,7 +158,7 @@ class CineWindow(Adw.ApplicationWindow):
             sub_back_color=init_setts["sub-back-color"],
             sub_shadow_color=init_setts["sub-back-color"],
             sub_use_margins=False,
-            osd_font="Adwaita Sans",
+            osd_font="Segoe UI" if sys.platform == "win32" else "Adwaita Sans",
             osd_bold=True,
             osd_bar=False,
             osd_blur=1,
@@ -235,17 +236,24 @@ class CineWindow(Adw.ApplicationWindow):
         self._is_inactive: bool = False
 
         self._video_area = VideoGLArea(self.mpv)
-        self.offload = Gtk.GraphicsOffload(child=self._video_area)
-        self.offload.set_black_background(True)
-        self.video_overlay.set_child(self.offload)
+
+        # GtkGraphicsOffload needs a Wayland/DMABuf compositor; elsewhere it is a
+        # plain pass-through, so keep the video area as a direct child there.
+        self.offload = None
+        if sys.platform != "win32":
+            self.offload = Gtk.GraphicsOffload(child=self._video_area)
+            self.offload.set_black_background(True)
+            self.video_overlay.set_child(self.offload)
+
+            self.offload.set_enabled(
+                Gtk.GraphicsOffloadEnabled.ENABLED
+                if settings.get_boolean("graphics-offload")
+                else Gtk.GraphicsOffloadEnabled.DISABLED
+            )
+        else:
+            self.video_overlay.set_child(self._video_area)
 
         self.connect("realize", self._set_video_area_ctx)
-
-        self.offload.set_enabled(
-            Gtk.GraphicsOffloadEnabled.ENABLED
-            if settings.get_boolean("graphics-offload")
-            else Gtk.GraphicsOffloadEnabled.DISABLED
-        )
 
         self._setup_actions()
         self._setup_widgets()

@@ -21,6 +21,7 @@ __version__ = '1.0.8'
 
 from ctypes import *
 import ctypes.util
+import os
 import threading
 import queue
 import sys
@@ -39,6 +40,26 @@ locale.setlocale(locale.LC_NUMERIC, "C")
 
 
 def _get_backend():
+    if sys.platform == 'win32':
+        # On Windows the DLL is bundled next to the launcher (bin/), so plain
+        # names resolve through the PATH/PYTHONHOME we set. CINE_LIBMPV wins.
+        candidates = [os.environ.get('CINE_LIBMPV'),
+                      'libmpv-2.dll', 'mpv-2.dll', 'libmpv.dll']
+        for name in candidates:
+            if not name:
+                continue
+            try:
+                return CDLL(name)
+            except OSError:
+                continue
+
+        sofile = ctypes.util.find_library('mpv')
+        if sofile:
+            return CDLL(sofile)
+
+        raise OSError("Cannot find libmpv-2.dll. Put it in the bin/ folder next to Cine.exe, "
+                      "or set the CINE_LIBMPV environment variable to its full path.")
+
     try:
         return CDLL("libmpv.so.2")
     except OSError:

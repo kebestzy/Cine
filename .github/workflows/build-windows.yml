@@ -1,0 +1,91 @@
+name: Build Windows
+
+# Builds the portable Windows bundle + installer entirely on GitHub runners.
+# Nothing has to be installed on a developer machine: download the artifact
+# "Cine-Windows-x64" (or CineSetup-*.exe) and run it.
+
+on:
+  push:
+    branches:
+      - windows-port
+    paths-ignore:
+      - "**/*.md"
+  pull_request:
+    branches:
+      - windows-port
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (UCRT64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # MSYS2 is preinstalled on the runner; this action puts us in UCRT64 and
+      # installs the packages the bundle needs. All of it is ephemeral.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          pacboy: >-
+            gtk4:p
+            libadwaita:p
+            python-gobject:p
+            python-pillow:p
+            blueprint-compiler:p
+            mpv:p
+            yt-dlp:p
+            meson:p
+            ninja:p
+            gettext:p
+            gcc:p
+            adwaita-icon-theme:p
+            librsvg:p
+            icoutils:p
+            iso-codes:p
+
+      - name: Build portable bundle
+        run: bash build-aux/windows/build.sh
+
+      - name: Show bundle size
+        shell: pwsh
+        run: |
+          $dist = "build-win/Cine"
+          $size = (Get-ChildItem -Recurse -File $dist | Measure-Object -Property Length -Sum).Sum
+          "{0:N1} MB in {1} files" -f ($size / 1MB), (Get-ChildItem -Recurse -File $dist).Count
+          if (Test-Path "$dist/cine.log") { Get-Content "$dist/cine.log" -Tail 50 }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $iscc) { throw "ISCC.exe not found on this runner" }
+          & $iscc "/DMyAppVersion=$(Get-Content build-win/Cine/VERSION)" build-win/Cine.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build-win/Cine/*" -DestinationPath "build-win/Cine-Windows-x64.zip" -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cine-Windows-x64
+          path: |
+            build-win/Cine-Windows-x64.zip
+            build-win/installer/*.exe
+          if-no-files-found: error
+          retention-days: 30

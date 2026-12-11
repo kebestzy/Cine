@@ -18,6 +18,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import logging
+import sys
 from gettext import gettext as _
 
 from gi.repository import Adw, Gio, GLib
@@ -414,3 +415,24 @@ class MPRIS:
             pass
 
         return False
+
+
+class NullMediaSession:
+    """Stand-in for MPRIS where there is no D-Bus session bus (Windows).
+
+    Mirrors the public surface used by window.py so callers stay unchanged.
+    """
+
+    def __init__(self, app=None) -> None:
+        self._app = app
+
+    def __getattr__(self, _name):
+        def _noop(*_args, **_kwargs):
+            return None
+
+        return _noop
+
+
+# No D-Bus session bus on Windows; keep the import in main.py/window.py intact.
+if sys.platform == "win32":
+    MPRIS = NullMediaSession

@@ -22,15 +22,20 @@ import gettext
 import json
 import logging
 import os
+import sys
 from functools import lru_cache
 from urllib.parse import urlparse
 
-from gi.repository import Gdk, GdkWayland, GdkX11, GLib
+from gi.repository import Gdk, GLib
+
+if sys.platform != "win32":
+    from gi.repository import GdkWayland, GdkX11
 
 logging.basicConfig(format="%(levelname)s: [%(filename)s:%(lineno)d] %(message)s")
 logger = logging.getLogger(__name__)
 
-gtk = ctypes.CDLL("libgtk-4.so.1")
+# Only used to reach the Wayland/X11 display handles below.
+gtk = None if sys.platform == "win32" else ctypes.CDLL("libgtk-4.so.1")
 display = Gdk.Display.get_default()
 
 DEFAULT_OCCUPY_SCREEN = 0.4
@@ -168,6 +173,11 @@ def timeout_add_seconds_once(interval: int, func, *args, **kwargs) -> int:
 
 def get_display_param():
     param = {}
+
+    # libmpv on Windows renders into the GL context we hand it and needs no
+    # native display handle (render.h: x11_display/wl_display are POSIX only).
+    if sys.platform == "win32":
+        return param
 
     # see https://gist.github.com/omnp/6ac3385e2b3f6cab987d84e6477e636a
 
@@ -308,10 +318,27 @@ def append_modifiers(key_state, mods: list):
         mods.append("Meta")
 
 
+def _iso639_json_path() -> str:
+    """Locates iso_639-2.json (bundled on Windows, system path on Linux)."""
+    install_dir = os.path.dirname(os.path.abspath(sys.executable))
+    candidates = [
+        os.environ.get("CINE_ISO639_JSON", ""),
+        os.path.join(install_dir, "share", "iso-codes", "json", "iso_639-2.json"),
+        os.path.join(install_dir, "share", "iso-codes", "json", "iso_639-2.json"),
+        "/usr/share/iso-codes/json/iso_639-2.json",
+    ]
+
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+
+    return candidates[-1]
+
+
 @lru_cache(maxsize=1)
 def _load_iso639_map() -> dict[str, str]:
     try:
-        with open("/usr/share/iso-codes/json/iso_639-2.json", encoding="utf-8") as f:
+        with open(_iso639_json_path(), encoding="utf-8") as f:
             entries = json.load(f).get("639-2", [])
 
         mapping: dict[str, str] = {}

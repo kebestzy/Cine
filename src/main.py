@@ -31,9 +31,11 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GObject", "2.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("Gtk", "4.0")
-gi.require_version("GdkX11", "4.0")
-gi.require_version("GdkWayland", "4.0")
 gi.require_version("Pango", "1.0")
+
+if sys.platform != "win32":
+    gi.require_version("GdkX11", "4.0")
+    gi.require_version("GdkWayland", "4.0")
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
@@ -44,10 +46,13 @@ from .window import CineWindow
 
 logger = logging.getLogger(__name__)
 
-os.environ["GSK_RENDERER"] = "gl"
+# GLArea (and libmpv's opengl render API) need a GL backed renderer. Respect an
+# existing value so a broken GL stack can be diagnosed with GSK_RENDERER=cairo.
+os.environ.setdefault("GSK_RENDERER", "gl")
 
-# Set the icon shown in gnome sound settings
-os.environ["PIPEWIRE_PROPS"] = '{application.icon-name="io.github.diegopvlk.Cine"}'
+if sys.platform != "win32":
+    # Set the icon shown in gnome sound settings
+    os.environ["PIPEWIRE_PROPS"] = '{application.icon-name="io.github.diegopvlk.Cine"}'
 
 
 class CineApplication(Adw.Application):
