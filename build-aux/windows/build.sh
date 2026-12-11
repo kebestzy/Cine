@@ -226,15 +226,7 @@ if ! PATH="$DIST/bin:/usr/bin" \
     GSETTINGS_SCHEMA_DIR="$DIST/share/glib-2.0/schemas" \
     GDK_PIXBUF_MODULEDIR="$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders" \
     GDK_PIXBUF_MODULE_FILE="$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" \
-    "$DIST/bin/python.exe" -c "
-import gi
-gi.require_version('Gtk', '4.0')
-gi.require_version('Adw', '1')
-from gi.repository import Gtk, Adw, Gio, GLib
-Gio.Resource.load(r'$DIST_WIN/share/cine/cine.gresource')._register()
-from cine import main, window, mpris, utils
-print('imports OK; Adw', Adw.MAJOR_VERSION, Adw.MINOR_VERSION)
-"; then
+    "$DIST/bin/python.exe" "$ROOT/build-aux/windows/smoke_test.py" "$DIST_WIN"; then
     echo "SMOKE TEST FAILED - the bundle is missing DLLs/typelibs"
     exit 1
 fi
