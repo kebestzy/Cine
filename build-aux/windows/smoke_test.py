@@ -31,11 +31,34 @@ step(f"versions: gtk {Gtk.MAJOR_VERSION}.{Gtk.MINOR_VERSION}.{Gtk.MICRO_VERSION}
      f"adw {Adw.MAJOR_VERSION}.{Adw.MINOR_VERSION}.{Adw.MICRO_VERSION}")
 
 step(f"Adw.Dialog gtype -> {GObject.type_name(Adw.Dialog.__gtype__)}")
+step(f"Adw.Application gtype -> {GObject.type_name(Adw.Application.__gtype__)}")
+step(f"Adw.AboutDialog gtype -> {GObject.type_name(Adw.AboutDialog.__gtype__)}")
+step(f"Adw.ShortcutsDialog gtype -> {GObject.type_name(Adw.ShortcutsDialog.__gtype__)}")
 step(f"Gtk.ApplicationWindow gtype -> {GObject.type_name(Gtk.ApplicationWindow.__gtype__)}")
 
 step("register gresource")
 resource = Gio.Resource.load(os.path.join(DIST, "share", "cine", "cine.gresource"))
 resource._register()
+
+step("inspect libadwaita on disk")
+import ctypes
+
+for root, _dirs, files in os.walk(DIST):
+    for name in files:
+        if "adwaita" in name.lower() and name.lower().endswith(".dll"):
+            step(f"  found: {os.path.relpath(os.path.join(root, name), DIST)}")
+
+adw_dll = os.path.join(DIST, "bin", "libadwaita-1-0.dll")
+try:
+    lib = ctypes.WinDLL(adw_dll)
+    for sym in ("adw_dialog_get_type", "adw_application_get_type", "adw_about_dialog_get_type"):
+        try:
+            getattr(lib, sym)
+            step(f"  {sym}: present")
+        except AttributeError:
+            step(f"  {sym}: MISSING")
+except OSError as exc:
+    step(f"  cannot load {adw_dll}: {exc}")
 
 step("look up template resources")
 for name in ("preferences.ui", "window.ui", "options.ui", "playlist.ui", "history.ui"):
