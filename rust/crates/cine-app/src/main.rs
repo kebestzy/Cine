@@ -3,6 +3,7 @@
 mod context;
 mod dialogs;
 mod video;
+mod preview;
 mod window;
 
 use adw::prelude::*;

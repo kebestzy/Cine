@@ -36,6 +36,7 @@ mod imp {
         #[template_child] pub context_popover_menu: gtk::TemplateChild<gtk::PopoverMenu>,
         pub context: RefCell<Option<Rc<UiContext>>>,
         pub video: RefCell<Option<crate::video::Video>>,
+        pub preview: crate::preview::PreviewSlot,
         pub syncing: Cell<bool>,
         pub dragging: Cell<bool>,
         pub was_paused: Cell<bool>,
@@ -71,6 +72,7 @@ mod imp {
     impl ObjectImpl for CineWindow {
         fn dispose(&self) {
             if let Some(source) = self.hold.borrow_mut().take() { source.remove(); }
+            self.preview.borrow_mut().take();
             if let Some(video) = self.video.borrow_mut().take() { video.release(); }
             if let Some(context) = self.context.borrow_mut().take() { context.player.shutdown(); }
             self.dispose_template();
@@ -294,6 +296,31 @@ impl CineWindow {
                 win.imp().loop_btn.set_icon_name(if next=="file"{"cine-repeat-file-symbolic"}else{"cine-playlist-repeat-symbolic"});
             }}
         });
+        let hover=gtk::EventControllerMotion::new();
+        let weak=self.downgrade();
+        hover.connect_motion(move|_,x,_|{
+            let Some(win)=weak.upgrade()else{return};
+            let Some(ctx)=win.context()else{return};
+            let duration=ctx.value("duration").as_f64().unwrap_or(0.0);
+            let width=win.imp().video_progress_scale.width().max(1) as f64;
+            let time=(x/width*duration).clamp(0.0,duration.max(0.0));
+            win.imp().video_progress_scale.set_tooltip_text(Some(&cine_core::format_time(time)));
+            if !ctx.settings.boolean("thumbnail-preview")||win.imp().dragging.get(){win.imp().preview.borrow_mut().take();return;}
+            let path=ctx.value("path").as_str().unwrap_or_default().to_owned();
+            if path.is_empty()||!cine_core::is_local_path(&path){return;}
+            let mut preview=win.imp().preview.borrow_mut();
+            if preview.as_ref().is_some_and(|p|p.path!=path){preview.take();}
+            if preview.is_none(){
+                match crate::preview::Preview::new(&win.imp().video_progress_scale,path,ctx.settings.boolean("hwdec")){
+                    Ok(value)=>*preview=Some(value),
+                    Err(error)=>crate::log(&error),
+                }
+            }
+            if let Some(preview)=preview.as_ref(){preview.seek(time,x as i32);}
+        });
+        let weak=self.downgrade();
+        hover.connect_leave(move|_|{if let Some(win)=weak.upgrade(){if let Some(preview)=win.imp().preview.borrow().as_ref(){preview.hide();}}});
+        imp.video_progress_scale.add_controller(hover);
         let click=gtk::GestureClick::new();
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak=self.downgrade();
@@ -307,7 +334,7 @@ impl CineWindow {
         let weak=self.downgrade();
         keys.connect_key_pressed(move|_,key,_,modifiers|{
             let Some(win)=weak.upgrade()else{return glib::Propagation::Proceed};
-            if win.focus().is_some_and(|widget|widget.is::<gtk::Text>()||widget.is::<gtk::Entry>()){return glib::Propagation::Proceed;}
+            if gtk::prelude::GtkWindowExt::focus(&win).is_some_and(|widget|widget.is::<gtk::Text>()||widget.is::<gtk::Entry>()){return glib::Propagation::Proceed;}
             let Some(ctx)=win.context()else{return glib::Propagation::Proceed};
             if key==gdk::Key::space {
                 if win.imp().hold.borrow().is_none()&&!win.imp().holding.get(){
@@ -393,6 +420,7 @@ impl CineWindow {
             "seeking"|"paused-for-cache"=>imp.spinner.set_visible(value.as_bool().unwrap_or(false)),
             "track-list"=>self.update_tracks(&value),
             "chapter-list"=>self.update_chapters(&value),
+            "path"=>{self.imp().preview.borrow_mut().take();},
             "playlist"|"playlist-pos"=>{let position=ctx.value("playlist-pos").as_i64().unwrap_or(-1);let len=ctx.value("playlist").as_array().map_or(0,|v|v.len());imp.previous_btn.set_sensitive(position>0);imp.next_btn.set_sensitive(position>=0&&(position as usize)+1<len);},
             "video-params"=>imp.audio_only_icon.set_visible(value.is_null()),
             "fullscreen"=>if value.as_bool().unwrap_or(false){self.fullscreen()}else{self.unfullscreen()},
@@ -432,6 +460,7 @@ impl CineWindow {
         if let Some(ctx)=self.context(){
             let _=ctx.settings.set_boolean("is-maximized",self.is_maximized());
             if ctx.settings.boolean("save-video-position"){ctx.command(&["write-watch-later-config"]);}
+            self.imp().preview.borrow_mut().take();
             if let Some(video)=self.imp().video.borrow_mut().take(){video.release();}
             ctx.player.shutdown();
         }
