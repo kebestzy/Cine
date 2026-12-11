@@ -320,15 +320,17 @@ def append_modifiers(key_state, mods: list):
 
 def _iso639_json_path() -> str:
     """Locates iso_639-2.json (bundled on Windows, system path on Linux)."""
-    install_dir = os.path.dirname(os.path.abspath(sys.executable))
-    candidates = [
-        os.environ.get("CINE_ISO639_JSON", ""),
-        os.path.join(install_dir, "share", "iso-codes", "json", "iso_639-2.json"),
-        os.path.join(install_dir, "share", "iso-codes", "json", "iso_639-2.json"),
-        "/usr/share/iso-codes/json/iso_639-2.json",
-    ]
+    rel = ("share", "iso-codes", "json", "iso_639-2.json")
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    # On Windows the interpreter lives in <app>/bin and the package in <app>/cine,
+    # so both the executable's directory and its parent are candidate roots.
+    roots = (exe_dir, os.path.dirname(exe_dir), pkg_dir)
+    candidates = [os.environ.get("CINE_ISO639_JSON", "")]
+    candidates += [os.path.join(root, *rel) for root in roots]
+    candidates.append("/usr/share/iso-codes/json/iso_639-2.json")
 
-    for path in candidates:
+    for path in dict.fromkeys(candidates):
         if path and os.path.exists(path):
             return path
 
