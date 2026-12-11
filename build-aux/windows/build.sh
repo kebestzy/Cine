@@ -219,6 +219,7 @@ cp "$ROOT/build-aux/windows/Cine.iss" "$OUT/Cine.iss"
 
 # ------------------------------------------------------------------- smoke test
 echo "==> smoke test (clean PATH, no MSYS2 leakage)"
+DIST_WIN=$(cygpath -m "$DIST")
 if ! PATH="$DIST/bin:/usr/bin" \
     PYTHONPATH="$DIST" \
     GI_TYPELIB_PATH="$DIST/lib/girepository-1.0" \
@@ -230,7 +231,7 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw, Gio, GLib
-Gio.Resource.load(r'$DIST/share/cine/cine.gresource')._register()
+Gio.Resource.load(r'$DIST_WIN/share/cine/cine.gresource')._register()
 from cine import main, window, mpris, utils
 print('imports OK; Adw', Adw.MAJOR_VERSION, Adw.MINOR_VERSION)
 "; then
