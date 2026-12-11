@@ -27,6 +27,8 @@ fn main() -> glib::ExitCode {
     if std::env::var_os("GSK_RENDERER").is_none() { std::env::set_var("GSK_RENDERER", "gl"); }
     let (_, data) = context::paths();
     let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcAll, "");
+    // libmpv's mpv_create() rejects any non-C LC_NUMERIC locale.
+    let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcNumeric, "C");
     let _ = gettextrs::bindtextdomain("cine", data.join("locale"));
     let _ = gettextrs::bind_textdomain_codeset("cine", "UTF-8");
     let _ = gettextrs::textdomain("cine");
