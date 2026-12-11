@@ -34,14 +34,17 @@ if sys.platform == "win32":
     # Windows has no EGL/GLX; use WGL. wglGetProcAddress only resolves extension
     # (non 1.1) entry points, so fall back to the opengl32 export table.
     _opengl32 = ctypes.WinDLL("opengl32.dll")
+    _kernel32 = ctypes.WinDLL("kernel32.dll")
 
     _wgl_get_proc_address = _opengl32.wglGetProcAddress
     _wgl_get_proc_address.restype = ctypes.c_void_p
     _wgl_get_proc_address.argtypes = [ctypes.c_char_p]
 
-    _gl_get_proc_address = _opengl32.GetProcAddress
-    _gl_get_proc_address.restype = ctypes.c_void_p
-    _gl_get_proc_address.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    # wglGetProcAddress does not resolve core 1.1 entry points; those have to go
+    # through the opengl32 export table via kernel32!GetProcAddress.
+    _kernel_get_proc_address = _kernel32.GetProcAddress
+    _kernel_get_proc_address.restype = ctypes.c_void_p
+    _kernel_get_proc_address.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
 
     glGetIntegerv = _opengl32.glGetIntegerv
     glGetIntegerv.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_int)]
@@ -65,7 +68,7 @@ def _get_proc_address(_inst, name):
     if sys.platform == "win32":
         addr = _wgl_get_proc_address(name)
         if not addr:
-            addr = _gl_get_proc_address(_opengl32._handle, name)
+            addr = _kernel_get_proc_address(_opengl32._handle, name)
         return addr
 
     return egl_get_proc_address(name)
