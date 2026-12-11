@@ -169,6 +169,28 @@ else
     echo "    closure clean"
 fi
 
+echo "==> verifying PE import tables against the bundle"
+NOT_BUNDLED=0
+while IFS= read -r f; do
+    while IFS= read -r imp; do
+        [ -n "$imp" ] || continue
+        if [ -e "$DIST/bin/$imp" ]; then
+            continue
+        fi
+        # System DLLs live in System32; anything else must ship with us.
+        if [ -e "/c/Windows/System32/$imp" ]; then
+            continue
+        fi
+        echo "    NOT BUNDLED: $(basename "$f") imports $imp"
+        NOT_BUNDLED=$((NOT_BUNDLED + 1))
+    done < <(objdump -p "$f" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name: //p')
+done < <(find "$DIST" -type f \( -name '*.pyd' -o -name '*.dll' -o -name '*.exe' \))
+if [ "$NOT_BUNDLED" -gt 0 ]; then
+    echo "    $NOT_BUNDLED imports are not satisfied by the bundle"
+else
+    echo "    all imports satisfied"
+fi
+
 # --------------------------------------------------------------------- launcher
 echo "==> building launcher"
 gcc -O2 -mwindows -o "$DIST/Cine.exe" "$ROOT/build-aux/windows/launcher.c" -lshell32 -luser32
