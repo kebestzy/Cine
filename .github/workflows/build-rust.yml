@@ -35,6 +35,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
+            git
             mingw-w64-ucrt-x86_64-rust
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-binutils
@@ -82,6 +83,14 @@ jobs:
           # The executable contains a frozen Python runtime internally; it has no
           # external Python dependency. Streaming sites may separately need JS.
           Invoke-WebRequest "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$($release.tag_name)/LICENSE" -OutFile "$out/yt-dlp-LICENSE"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            C:/msys64/home/runner/.cargo/registry
+            build-rust-win/target
+          key: rust-ucrt64-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml') }}
+          restore-keys: rust-ucrt64-
 
       - name: Build, test and assemble Rust bundle
         run: bash build-aux/windows/build-rust.sh

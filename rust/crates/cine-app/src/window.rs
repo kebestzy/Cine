@@ -80,7 +80,7 @@ mod imp {
     impl WindowImpl for CineWindow {
         fn close_request(&self) -> glib::Propagation {
             self.obj().begin_close();
-            glib::Propagation::Proceed
+            glib::Propagation::Stop
         }
     }
     impl ApplicationWindowImpl for CineWindow {}
@@ -165,8 +165,12 @@ impl CineWindow {
                     cine_mpv::Event::Property{name,value} => window.update_property(&name,value),
                     cine_mpv::Event::Error(error) => window.toast(&error),
                     cine_mpv::Event::Log(message) => crate::log(&message),
-                    cine_mpv::Event::Shutdown => break,
+                    cine_mpv::Event::Shutdown => window.begin_close(),
                 }
+            }
+            if let Some(window) = weak.upgrade() {
+                window.imp().context.borrow_mut().take();
+                window.destroy();
             }
         });
         if settings.boolean("is-maximized") { window.maximize(); }

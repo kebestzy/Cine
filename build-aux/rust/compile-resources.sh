@@ -8,6 +8,7 @@ BUILD_DIR=${1:?usage: compile-resources.sh BUILD_DIR}
 mkdir -p "$BUILD_DIR/ui"
 BUILD_DIR=$(cd "$BUILD_DIR" && pwd)
 blueprint-compiler batch-compile "$BUILD_DIR/ui" "$ROOT/src" "$ROOT"/src/*.blp
+python "$ROOT/build-aux/rust/adapt-options.py" "$BUILD_DIR/ui/options.ui"
 # The second source dir also resolves ../data/icons entries in the manifest.
 glib-compile-resources \
     --sourcedir="$BUILD_DIR/ui" --sourcedir="$ROOT/src" \

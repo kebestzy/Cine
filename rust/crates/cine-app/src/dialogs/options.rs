@@ -2,26 +2,6 @@ use super::*;
 use std::cell::Cell;
 use gtk::subclass::prelude::*;
 
-// GtkMenuButton is derivable at runtime (GTK uses G_DEFINE_TYPE_WITH_CODE),
-// but gtk-rs does not expose its private C instance/class layouts or an impl
-// trait. Reserve an opaque prefix larger than those layouts and let the normal
-// Widget subclass machinery chain all vfuncs. Never access that opaque storage.
-// The query below checks the bound against the installed GTK before use.
-#[repr(C)]
-pub struct OptionsInstance { parent_storage: [usize; 128] }
-unsafe impl glib::subclass::types::InstanceStruct for OptionsInstance { type Type = imp::OptionsMenuButton; }
-#[repr(C)]
-pub struct OptionsClass { parent_storage: [usize; 256] }
-unsafe impl glib::subclass::types::ClassStruct for OptionsClass { type Type = imp::OptionsMenuButton; }
-impl std::ops::Deref for OptionsClass {
-    type Target = glib::Class<OptionsMenuButton>;
-    fn deref(&self) -> &Self::Target { unsafe { &*(self as *const Self as *const Self::Target) } }
-}
-impl std::ops::DerefMut for OptionsClass {
-    fn deref_mut(&mut self) -> &mut Self::Target { unsafe { &mut *(self as *mut Self as *mut Self::Target) } }
-}
-unsafe impl glib::subclass::types::IsSubclassable<imp::OptionsMenuButton> for gtk::MenuButton {}
-
 mod imp {
     use super::*;
     #[derive(Default, gtk::CompositeTemplate)]
@@ -29,6 +9,7 @@ mod imp {
     pub struct OptionsMenuButton {
         pub ctx: Context,
         pub syncing: Cell<bool>,
+        #[template_child] pub options_button: TemplateChild<gtk::MenuButton>,
         #[template_child] pub popover: TemplateChild<gtk::Popover>,
         #[template_child] pub aspect_reset_btn: TemplateChild<gtk::Button>,
         #[template_child] pub crop_reset_btn: TemplateChild<gtk::Button>,
@@ -61,18 +42,8 @@ mod imp {
     impl ObjectSubclass for OptionsMenuButton {
         const NAME: &'static str = "OptionsMenuButton";
         type Type = super::OptionsMenuButton;
-        type ParentType = gtk::MenuButton;
-        type Instance = super::OptionsInstance;
-        type Class = super::OptionsClass;
+        type ParentType = gtk::Box;
         fn class_init(klass: &mut Self::Class) {
-            use glib::translate::IntoGlib;
-            let mut query = std::mem::MaybeUninit::<glib::gobject_ffi::GTypeQuery>::uninit();
-            unsafe {
-                glib::gobject_ffi::g_type_query(gtk::MenuButton::static_type().into_glib(), query.as_mut_ptr());
-                let query = query.assume_init();
-                assert!(query.instance_size as usize <= std::mem::size_of::<super::OptionsInstance>());
-                assert!(query.class_size as usize <= std::mem::size_of::<super::OptionsClass>());
-            }
             klass.bind_template();
             template_scope!(klass, super::OptionsMenuButton, [
                 "_on_reset_all_options", "_on_aspect_changed", "_on_aspect_reset", "_on_crop_changed", "_on_crop_reset",
@@ -89,7 +60,7 @@ mod imp {
         fn constructed(&self) {
             self.parent_constructed();
             let weak = self.obj().downgrade();
-            self.obj().connect_active_notify(move |button| {
+            self.options_button.connect_active_notify(move |button| {
                 if button.is_active() { if let Some(obj) = weak.upgrade() { obj.sync(); } }
             });
             for (_, spin, _, _) in self.obj().controls() {
@@ -107,11 +78,12 @@ mod imp {
         fn dispose(&self) { self.dispose_template(); }
     }
     impl WidgetImpl for OptionsMenuButton {}
+    impl BoxImpl for OptionsMenuButton {}
 }
 glib::wrapper! {
     pub struct OptionsMenuButton(ObjectSubclass<imp::OptionsMenuButton>)
-        @extends gtk::Widget, gtk::MenuButton,
-        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+        @extends gtk::Widget, gtk::Box,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 const RATIOS: [f64; 10] = [-1.0,16.0/9.0,4.0/3.0,1.0,1.6,2.0,2.21,2.35,2.39,1.25];
 impl OptionsMenuButton {

@@ -223,7 +223,10 @@ impl Preferences {
         }
     }
 }
-fn flatpak_restricted()->bool {std::env::var_os("FLATPAK_ID").is_some() && !std::path::Path::new("/run/host/home").exists()}
+fn flatpak_restricted()->bool {
+    if std::env::var_os("FLATPAK_ID").is_none() && std::env::var("container").ok().as_deref()!=Some("flatpak") {return false;}
+    !std::fs::read_to_string("/.flatpak-info").ok().is_some_and(|text|text.lines().any(|line|line.strip_prefix("filesystems=").is_some_and(|list|list.split(';').any(|p|p=="host" || p=="host:rw"))))
+}
 fn update_offload(widget:&gtk::Widget,enabled:bool) {
     if let Some(offload)=widget.downcast_ref::<gtk::GraphicsOffload>() {offload.set_enabled(if enabled {gtk::GraphicsOffloadEnabled::Enabled} else {gtk::GraphicsOffloadEnabled::Disabled});}
     let mut child=widget.first_child();
