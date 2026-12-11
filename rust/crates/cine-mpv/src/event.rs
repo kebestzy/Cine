@@ -7,6 +7,7 @@ use std::ffi::CStr;
 pub enum Event {
     Property { name: String, value: Value },
     Log(String),
+    FileLoaded,
     /// Shutdown has started. Release the renderer on its GL context; receiver
     /// closure after draining queued events acknowledges completed core teardown.
     Shutdown,
@@ -52,6 +53,7 @@ pub(crate) unsafe fn decode(event: &ffi::MpvEvent) -> Result<Option<Event>, Stri
                 Ok(Some(Event::Log(format!("[{}] {}: {}", property::text(log.prefix),
                     property::text(log.level), property::text(log.text).trim_end()))))
             }
+            ffi::EVENT_FILE_LOADED => Ok(Some(Event::FileLoaded)),
             ffi::EVENT_END_FILE => {
                 let end = event.data.cast::<ffi::EventEndFile>().as_ref()
                     .ok_or("null mpv end-file event")?;

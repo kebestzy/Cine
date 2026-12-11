@@ -1,9 +1,8 @@
 use super::*;
 use adw::{prelude::*,subclass::prelude::*};
 
-// mpv owns the append stream. Rewriting from a UI snapshot could lose entries
-// written by this or another process, so this dialog never rewrites history.
-const READ_ONLY:&str="History deletion is unavailable while playback may be writing history.";
+use std::cell::Cell;
+use std::path::PathBuf;
 mod imp {
     use super::*;
     #[derive(Default,gtk::CompositeTemplate)]
@@ -12,6 +11,11 @@ mod imp {
         pub ctx:Context,
         pub groups:RefCell<Vec<adw::PreferencesGroup>>,
         pub entries:RefCell<Vec<cine_core::HistoryEntry>>,
+        pub path:RefCell<PathBuf>,
+        pub busy:Cell<bool>,
+        pub has_content:Cell<bool>,
+        pub load_all:Cell<bool>,
+        pub generation:Cell<u64>,
         #[template_child] pub toast_overlay:TemplateChild<adw::ToastOverlay>,
         #[template_child] pub clear_btn:TemplateChild<gtk::Button>,
         #[template_child] pub hist_box:TemplateChild<gtk::Box>,
@@ -38,29 +42,101 @@ glib::wrapper! {
 pub(super) fn present(ctx:Rc<UiContext>) {
     let dialog:HistoryDialog=glib::Object::new(); *dialog.imp().ctx.borrow_mut()=Rc::downgrade(&ctx);
     let snapshot=ctx.value("watch-history-path");
-    let path=snapshot.as_str().map(std::path::PathBuf::from).unwrap_or_else(||ctx.config_dir.join("watch_history.jsonl"));
-    dialog.imp().clear_btn.set_sensitive(false);dialog.imp().clear_btn.set_tooltip_text(Some(READ_ONLY));
-    dialog.imp().spinner.set_visible(true);dialog.imp().placeholder_img.set_visible(false);
+    *dialog.imp().path.borrow_mut()=snapshot.as_str().map(PathBuf::from).unwrap_or_else(||ctx.config_dir.join("watch_history.jsonl"));
     dialog.present(Some(&ctx.window));
-    let (sender,receiver)=async_channel::bounded(1);
-    std::thread::spawn(move || {let result=match std::fs::read_to_string(path) {
-        Ok(text)=>Ok(cine_core::deduplicate_history(cine_core::parse_history(&text))),
-        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok(Vec::new()),
-        Err(error)=>Err(error.to_string())
-    };let _=sender.send_blocking(result);});
-    let weak=dialog.downgrade();
-    glib::spawn_future_local(async move {
-        let Ok(result)=receiver.recv().await else {return;};let Some(dialog)=weak.upgrade() else {return;};
-        match result {
-            Ok(entries)=> {*dialog.imp().entries.borrow_mut()=entries;dialog.populate(false);}
-            Err(error)=> {dialog.imp().spinner.set_visible(false);dialog.imp().placeholder_img.set_visible(true);dialog.imp().toast_overlay.add_toast(adw::Toast::new(&format!("Could not read history: {error}")));}
-        }
-    });
+    dialog.refresh();
 }
 impl HistoryDialog {
-    fn dispatch(&self,_name:&str,_values:&[glib::Value]) {self.imp().toast_overlay.add_toast(adw::Toast::new(READ_ONLY));}
-    fn populate(&self,all:bool) {
+    fn set_busy(&self,busy:bool) {
+        let i=self.imp();i.busy.set(busy);
+        i.clear_btn.set_sensitive(!busy && i.has_content.get());
+        i.history_prefs_page.set_sensitive(!busy);
+        i.spinner.set_visible(busy);
+    }
+    fn refresh(&self) {
         let i=self.imp();
+        let generation=i.generation.get().wrapping_add(1);i.generation.set(generation);
+        let path=i.path.borrow().clone();
+        self.set_busy(true);i.placeholder_img.set_visible(false);
+        let (sender,receiver)=async_channel::bounded(1);
+        let spawn=std::thread::Builder::new().name("cine-history-read".into()).spawn(move || {
+            let result=match std::fs::read(path) {
+                Ok(bytes)=> {
+                    let entries=bytes.split(|byte| *byte==b'\n')
+                        .filter_map(|line|serde_json::from_slice(line).ok())
+                        .filter_map(cine_core::HistoryEntry::from_raw).collect();
+                    Ok((cine_core::deduplicate_history(entries),!bytes.is_empty()))
+                },
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound=>Ok((Vec::new(),false)),
+                Err(error)=>Err(error.to_string()),
+            };
+            let _=sender.send_blocking(result);
+        });
+        if let Err(error)=spawn {
+            self.set_busy(false);
+            i.toast_overlay.add_toast(adw::Toast::new(&format!("Could not read history: {error}")));
+            return;
+        }
+        let weak=self.downgrade();
+        glib::spawn_future_local(async move {
+            let result=receiver.recv().await.unwrap_or_else(|_|Err("History reader stopped".into()));
+            let Some(dialog)=weak.upgrade() else {return;};let i=dialog.imp();
+            if i.generation.get()!=generation {return;}
+            match result {
+                Ok((entries,has_content))=> {
+                    i.has_content.set(has_content);*i.entries.borrow_mut()=entries;
+                    dialog.populate(i.load_all.get());
+                }
+                Err(error)=> {
+                    // Keep the previous snapshot available if a refresh fails.
+                    dialog.set_busy(false);
+                    i.placeholder_img.set_visible(i.entries.borrow().is_empty());
+                    i.toast_overlay.add_toast(adw::Toast::new(&format!("Could not read history: {error}")));
+                }
+            }
+        });
+    }
+    fn mutate(&self,receiver:async_channel::Receiver<Result<(),String>>) {
+        self.set_busy(true);
+        let generation=self.imp().generation.get().wrapping_add(1);
+        self.imp().generation.set(generation);
+        let weak=self.downgrade();
+        glib::spawn_future_local(async move {
+            let result=receiver.recv().await.unwrap_or_else(|_|Err("History worker stopped".into()));
+            let Some(dialog)=weak.upgrade() else {return;};
+            if dialog.imp().generation.get()!=generation {return;}
+            match result {
+                Ok(())=>dialog.refresh(),
+                Err(error)=> {
+                    dialog.set_busy(false);
+                    dialog.imp().toast_overlay.add_toast(adw::Toast::new(&format!("Could not update history: {error}")));
+                }
+            }
+        });
+    }
+    fn dispatch(&self,name:&str,_values:&[glib::Value]) {
+        if name!="_on_clear_history" || self.imp().busy.get() {return;}
+        let confirm=adw::AlertDialog::builder()
+            .heading(gettextrs::gettext("Clear Watch History?"))
+            .body(gettextrs::gettext("This will permanently remove all watch history."))
+            .build();
+        confirm.add_response("cancel",&gettextrs::gettext("Cancel"));
+        confirm.add_response("clear",&gettextrs::gettext("Clear All"));
+        confirm.set_response_appearance("clear",adw::ResponseAppearance::Destructive);
+        confirm.set_default_response(Some("cancel"));confirm.set_close_response("cancel");
+        self.set_busy(true);self.imp().spinner.set_visible(false);
+        let weak=self.downgrade();
+        confirm.connect_response(None,move |_,response| {
+            let Some(dialog)=weak.upgrade() else {return;};dialog.set_busy(false);
+            if response=="clear" {
+                let path=dialog.imp().path.borrow().clone();
+                dialog.mutate(crate::history_store::clear(path));
+            }
+        });
+        confirm.present(Some(self));
+    }
+    fn populate(&self,all:bool) {
+        let i=self.imp();i.load_all.set(all);
         for group in i.groups.borrow_mut().drain(..) {i.history_prefs_page.remove(&group);}
         let entries=i.entries.borrow();let total=entries.len();
         let mut groups=std::collections::BTreeMap::<String,adw::PreferencesGroup>::new();
@@ -71,7 +147,13 @@ impl HistoryDialog {
             let day=date.format("%Y-%m-%d").map(|v|v.to_string()).unwrap_or_default();
             let group=groups.entry(day).or_insert_with(|| {let group=adw::PreferencesGroup::new();group.set_title(&date.format("%x").map(|v|v.to_string()).unwrap_or_default());group});
             let row=adw::ActionRow::new();row.set_title(&glib::markup_escape_text(&entry.display_title()));row.set_title_lines(1);row.set_tooltip_text(Some(&entry.path));row.set_activatable(true);row.add_css_class("row-history");
-            let remove=gtk::Button::from_icon_name("edit-delete-symbolic");remove.add_css_class("flat");remove.add_css_class("circular");remove.set_valign(gtk::Align::Center);remove.set_sensitive(false);remove.set_tooltip_text(Some(READ_ONLY));row.add_suffix(&remove);
+            let remove=gtk::Button::from_icon_name("edit-delete-symbolic");remove.add_css_class("flat");remove.add_css_class("circular");remove.set_valign(gtk::Align::Center);remove.set_tooltip_text(Some(&gettextrs::gettext("Remove from History")));row.add_suffix(&remove);
+            let media_path=entry.path.clone();let time=entry.time;let weak=self.downgrade();
+            remove.connect_clicked(move |_| {
+                let Some(dialog)=weak.upgrade() else {return;};if dialog.imp().busy.get() {return;}
+                let path=dialog.imp().path.borrow().clone();
+                dialog.mutate(crate::history_store::remove(path,media_path.clone(),time));
+            });
             let path=entry.path.clone();let weak=self.downgrade();
             row.connect_activated(move |_| {if let Some(obj)=weak.upgrade() {if let Some(ctx)=context(&obj.imp().ctx) {ctx.open(&[path.clone()],false);set(&ctx,"pause","no");obj.close();}}});
             if cine_core::is_local_path(&entry.path) {
@@ -91,6 +173,6 @@ impl HistoryDialog {
             let group=adw::PreferencesGroup::new();let load=gtk::Button::with_label(&format!("Load All (+{})",total-100));load.add_css_class("pill");load.set_halign(gtk::Align::Center);
             let weak=self.downgrade();load.connect_clicked(move |_|{if let Some(obj)=weak.upgrade() {obj.populate(true);}});group.add(&load);i.history_prefs_page.add(&group);i.groups.borrow_mut().push(group);
         }
-        i.spinner.set_visible(false);i.placeholder_img.set_visible(total==0);i.history_prefs_page.set_visible(total>0);
+        self.set_busy(false);i.placeholder_img.set_visible(total==0);i.history_prefs_page.set_visible(total>0);
     }
 }

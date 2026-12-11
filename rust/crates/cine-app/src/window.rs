@@ -41,6 +41,8 @@ mod imp {
         pub dragging: Cell<bool>,
         pub was_paused: Cell<bool>,
         pub ready: Cell<bool>,
+        pub history_generation: Cell<u64>,
+        pub history_writes: Cell<u32>,
         pub closing: Cell<bool>,
         pub remaining: Cell<bool>,
         pub pending: RefCell<Vec<String>>,
@@ -113,7 +115,7 @@ impl CineWindow {
             ("audio-file-auto", "fuzzy"), ("sub-auto", "fuzzy"),
             ("sub-file-paths", "sub:subs:subtitles:Sub:Subs:Subtitles:srt:srts:Srt:Srts"),
             ("volume-max", "150"), ("ytdl", "yes"), ("autocreate-playlist", "filter"),
-            ("save-watch-history", "yes"), ("osd-bar", "no"),
+            ("save-watch-history", "no"), ("osd-bar", "no"),
             ("screenshot-template", "cine_%n"),
         ].into_iter().map(|(k,v)|(k.into(),v.into())).collect();
         options.extend([
@@ -128,6 +130,8 @@ impl CineWindow {
         ]);
         if let Some(path) = screenshots { options.push(("screenshot-directory".into(),path.to_string_lossy().into_owned())); }
         let (player, events) = cine_mpv::Player::new(options)?;
+        // All Rust windows share one serialized history writer.
+        player.set("save-watch-history", "no");
         player.command(&["load-input-conf", &format!("memory://{}", include_str!("input.conf"))]);
         player.command(&["load-input-conf", &config_dir.join("input.conf").to_string_lossy()]);
         for option in ["vid", "aid", "volume", "sub-scale", "ab-loop-a", "ab-loop-b"] {
@@ -167,10 +171,14 @@ impl CineWindow {
                     cine_mpv::Event::Property{name,value} => window.update_property(&name,value),
                     cine_mpv::Event::Error(error) => window.toast(&error),
                     cine_mpv::Event::Log(message) => crate::log(&message),
+                    cine_mpv::Event::FileLoaded => window.record_history(),
                     cine_mpv::Event::Shutdown => window.begin_close(),
                 }
             }
             if let Some(window) = weak.upgrade() {
+                while window.imp().history_writes.get()>0 {
+                    glib::timeout_future(std::time::Duration::from_millis(10)).await;
+                }
                 window.imp().context.borrow_mut().take();
                 window.destroy();
             }
@@ -453,6 +461,29 @@ impl CineWindow {
             let title=chapter["title"].as_str().map(str::to_owned).unwrap_or_else(||format!("Chapter {}",index+1));
             let item=gio::MenuItem::new(Some(&title),None);item.set_action_and_target_value(Some("win.chapter"),Some(&(index as i32).to_variant()));self.imp().chapters_menu.append_item(&item);
         }}
+    }
+    fn record_history(&self) {
+        let generation=self.imp().history_generation.get().wrapping_add(1);
+        self.imp().history_generation.set(generation);
+        let weak=self.downgrade();
+        // Let the owned property events accompanying FILE_LOADED reach GTK first.
+        glib::timeout_add_local_once(std::time::Duration::from_millis(100),move||{
+            let Some(window)=weak.upgrade()else{return};
+            if window.imp().closing.get()||window.imp().history_generation.get()!=generation{return;}
+            let Some(ctx)=window.context()else{return};
+            let path=ctx.value("path").as_str().unwrap_or_default().to_owned();
+            if path.is_empty(){return;}
+            let time=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.0);
+            let entry=serde_json::json!({"path":path,"time":time,"title":ctx.value("media-title").as_str().unwrap_or_default()});
+            let history=ctx.value("watch-history-path").as_str().map(std::path::PathBuf::from).unwrap_or_else(||ctx.config_dir.join("watch_history.jsonl"));
+            let completion=crate::history_store::append(history,entry);
+            window.imp().history_writes.set(window.imp().history_writes.get()+1);
+            let weak=window.downgrade();
+            glib::spawn_future_local(async move{
+                if let Ok(Err(error))=completion.recv().await{crate::log(&error);}
+                if let Some(window)=weak.upgrade(){window.imp().history_writes.set(window.imp().history_writes.get().saturating_sub(1));}
+            });
+        });
     }
     fn begin_close(&self){
         if self.imp().closing.replace(true){return;}

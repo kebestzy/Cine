@@ -107,7 +107,7 @@ if command -v rustfmt >/dev/null; then
 else
     echo 'rustfmt is not packaged in this runner; formatting check skipped.' > "$META/cargo-fmt.log"
 fi
-cargo test --locked -p cine-core -p cine-mpv 2>&1 | tee "$META/cargo-test.log"
+cargo test --locked -p cine-core -p cine-mpv -p cine-app 2>&1 | tee "$META/cargo-test.log"
 cargo build --locked --release -p cine-app --bin cine-rs --message-format=json-render-diagnostics \
     > >(tee "$META/cargo-build.jsonl") 2> >(tee "$META/cargo-build.log" >&2)
 cp "$CARGO_TARGET_DIR/$TARGET/release/cine-rs.exe" "$DIST/bin/"
@@ -119,7 +119,7 @@ VERSION=$(awk -F "'" '/^[[:space:]]*version:/ {print $2; exit}' "$ROOT/meson.bui
 printf '%s\n' "$VERSION" > "$DIST/VERSION"
 
 mkdir -p "$DIST/share/glib-2.0/schemas"
-cp "$PREFIX"/share/glib-2.0/schemas/*.gschema.xml "$DIST/share/glib-2.0/schemas/"
+cp "$PREFIX"/share/glib-2.0/schemas/*.xml "$DIST/share/glib-2.0/schemas/"
 cp "$ROOT"/data/*.gschema.xml "$DIST/share/glib-2.0/schemas/"
 glib-compile-schemas --strict "$DIST/share/glib-2.0/schemas"
 for po in "$ROOT"/po/*.po; do

@@ -1,9 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod context;
+mod history_store;
 mod dialogs;
 mod video;
 mod preview;
+mod platform;
 mod window;
 
 use adw::prelude::*;
@@ -42,7 +44,10 @@ fn main() -> glib::ExitCode {
         smoke_flag.set(smoke_flag.get()||options.contains("smoke-test"));
         std::ops::ControlFlow::Continue(())
     });
-    application.connect_startup(|app| {
+    let integration = Rc::new(std::cell::RefCell::new(None::<platform::Integration>));
+    let owner = integration.clone();
+    application.connect_startup(move |app| {
+        *owner.borrow_mut() = Some(platform::attach(app));
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         dialogs::register_types();
         window::CineWindow::static_type();
