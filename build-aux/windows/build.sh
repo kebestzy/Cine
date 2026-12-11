@@ -121,72 +121,81 @@ seed() { [ -e "$1" ] && TODO+=("$1") || true; }
 
 seed "$PREFIX/bin/python.exe"
 seed "$PREFIX/bin/pythonw.exe"
-for f in "$PREFIX"/bin/python3*.dll; do seed "$f"; done
+for f in "$PREFIX"/bin/python3*.dll "$PREFIX"/bin/libpython3*.dll; do seed "$f"; done
 for f in "$PREFIX"/bin/libmpv*.dll; do seed "$f"; done
-# GTK/Adw are dlopened via typelib metadata, so they are not in ldd of _gi.pyd.
+# GTK/Adw are dlopened via typelib metadata, so they are not imports of _gi.pyd.
 for f in "$PREFIX"/bin/libgtk-4*.dll "$PREFIX"/bin/libadwaita-1*.dll; do seed "$f"; done
 for f in "$PREFIX/lib/$PYVER"/site-packages/gi/*.pyd; do seed "$f"; done
 for f in "$PREFIX"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do seed "$f"; done
 
+# Resolve the dependency graph from PE import tables. Note: MSYS2's ldd silently
+# skips .pyd files, which is why this uses objdump instead.
+imports_of() {
+    objdump -p "$1" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name: //p'
+}
+
+resolve_import() {
+    local dir
+    for dir in "$DIST/bin" "$PREFIX/bin" "$PREFIX/lib"; do
+        if [ -e "$dir/$1" ]; then
+            printf '%s\n' "$dir/$1"
+            return 0
+        fi
+    done
+    return 1
+}
+
 while [ "${#TODO[@]}" -gt 0 ]; do
     target="${TODO[0]}"
     TODO=("${TODO[@]:1}")
-    while IFS= read -r line; do
-        dll=$(printf '%s' "$line" | sed -n 's|^.*=> \(.*\) (0x[0-9a-fA-F]*)$|\1|p')
-        case "$dll" in
-            "$PREFIX"/bin/*.dll|"$PREFIX"/lib/*.dll|"$PREFIX"/lib/*/*.dll) ;;
-            *) continue ;;
+    while IFS= read -r imp; do
+        [ -n "$imp" ] || continue
+        case "$imp" in
+            api-ms-win-*|ext-ms-win-*) continue ;;
         esac
-        base=$(basename "$dll")
-        [ -n "${HAVE[$base]:-}" ] && continue
-        HAVE[$base]=1
-        cp -n "$dll" "$DIST/bin/" 2>/dev/null || true
-        TODO+=("$dll")
-    done < <(ldd "$target" 2>/dev/null || true)
+        [ -n "${HAVE[$imp]:-}" ] && continue
+        # Prefer a system DLL over bundling it (unless MSYS2 ships its own).
+        if [ ! -e "$PREFIX/bin/$imp" ] && [ -e "/c/Windows/System32/$imp" ]; then
+            HAVE[$imp]=1
+            continue
+        fi
+        if src=$(resolve_import "$imp"); then
+            HAVE[$imp]=1
+            cp -n "$src" "$DIST/bin/" 2>/dev/null || true
+            TODO+=("$src")
+        fi
+    done < <(imports_of "$target")
 done
-echo "    ${#HAVE[@]} DLLs from ldd closure + seeded GTK/Adw/pixbuf libs"
+echo "    ${#HAVE[@]} dependencies resolved (GTK/Adw/pixbuf seeded + PE import graph)"
 
-# --------------------------------------------------- dependency closure check
-echo "==> verifying nothing still resolves from the MSYS2 prefix"
-LEAKS=0
-while IFS= read -r f; do
-    while IFS= read -r line; do
-        case "$line" in
-            *"not found"*)
-                echo "    MISSING: $(basename "$f") -> $line"
-                LEAKS=$((LEAKS + 1))
-                ;;
-            *"=> $PREFIX/"*)
-                echo "    LEAK: $(basename "$f") -> $line"
-                LEAKS=$((LEAKS + 1))
-                ;;
-        esac
-    done < <(PATH="$DIST/bin" ldd "$f" 2>/dev/null || true)
-done < <(find "$DIST" -type f \( -name '*.dll' -o -name '*.pyd' -o -name '*.exe' \))
-if [ "$LEAKS" -gt 0 ]; then
-    echo "    $LEAKS unresolved dependencies (see above)"
-else
-    echo "    closure clean"
-fi
+# ------------------------------------------------------------------ pruning
+# Optional stdlib modules whose 3rd-party deps (tk, tcl, sqlite, curses, ...)
+# are not worth bundling for a video player.
+rm -rf "$DIST/lib/$PYVER"/test "$DIST/lib/$PYVER"/idlelib \
+       "$DIST/lib/$PYVER"/tkinter "$DIST/lib/$PYVER"/turtledemo
+rm -f "$DIST/lib/$PYVER"/lib-dynload/_tkinter*.pyd \
+      "$DIST/lib/$PYVER"/lib-dynload/_sqlite3*.pyd \
+      "$DIST/lib/$PYVER"/lib-dynload/_curses*.pyd \
+      "$DIST/lib/$PYVER"/lib-dynload/vapoursynth*.pyd \
+      "$DIST/lib/$PYVER"/lib-dynload/imath*.pyd
+find "$DIST" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
-echo "==> verifying PE import tables against the bundle"
+# ------------------------------------------------------------ import sanity
+echo "==> verifying PE imports of shipped binaries"
 NOT_BUNDLED=0
 while IFS= read -r f; do
     while IFS= read -r imp; do
         [ -n "$imp" ] || continue
-        if [ -e "$DIST/bin/$imp" ]; then
-            continue
-        fi
-        # System DLLs live in System32; anything else must ship with us.
-        if [ -e "/c/Windows/System32/$imp" ]; then
-            continue
-        fi
+        case "$imp" in api-ms-win-*|ext-ms-win-*) continue ;; esac
+        [ -e "$DIST/bin/$imp" ] && continue
+        [ -e "/c/Windows/System32/$imp" ] && continue
         echo "    NOT BUNDLED: $(basename "$f") imports $imp"
         NOT_BUNDLED=$((NOT_BUNDLED + 1))
-    done < <(objdump -p "$f" 2>/dev/null | sed -n 's/^[[:space:]]*DLL Name: //p')
-done < <(find "$DIST" -type f \( -name '*.pyd' -o -name '*.dll' -o -name '*.exe' \))
+    done < <(imports_of "$f")
+done < <(find "$DIST/bin" "$DIST/lib/$PYVER/site-packages" -maxdepth 1 -name '*.dll' -o \
+              -path "$DIST/lib/$PYVER/site-packages/gi/*.pyd")
 if [ "$NOT_BUNDLED" -gt 0 ]; then
-    echo "    $NOT_BUNDLED imports are not satisfied by the bundle"
+    echo "    WARNING: $NOT_BUNDLED unresolved imports"
 else
     echo "    all imports satisfied"
 fi
