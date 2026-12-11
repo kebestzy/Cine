@@ -117,6 +117,9 @@ impl CineWindow {
         if cfg!(windows) && font.starts_with("Adwaita Sans") { font = "Segoe UI Semibold".into(); }
         let mut options:Vec<(String,String)> = [
             ("vo", "libmpv"), ("terminal", "no"), ("input-default-bindings", "no"),
+            // GTK renders on its UI thread. Let mpv schedule frames at their
+            // presentation time instead of sleeping inside the render callback.
+            ("video-timing-offset", "0"),
             ("config", "yes"), ("load-scripts", "yes"), ("osc", "no"),
             ("keep-open", "yes"), ("audio-display", "embedded-first"),
             ("audio-file-auto", "fuzzy"), ("sub-auto", "fuzzy"),
@@ -356,7 +359,10 @@ impl CineWindow {
             if let Some(source)=win.imp().preview_idle.borrow_mut().take(){source.remove();}
             let weak2=win.downgrade();
             *win.imp().preview_idle.borrow_mut()=Some(glib::timeout_add_local_once(std::time::Duration::from_secs(10),move||{
-                if let Some(win)=weak2.upgrade(){win.imp().preview.borrow_mut().take();}
+                if let Some(win)=weak2.upgrade(){
+                    win.imp().preview_idle.borrow_mut().take();
+                    win.imp().preview.borrow_mut().take();
+                }
             }));
         });
         imp.video_progress_scale.add_controller(hover);

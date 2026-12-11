@@ -17,6 +17,7 @@ impl Preview {
     pub fn new(parent: &gtk::Scale, path: String, hwdec: bool) -> Result<Self, String> {
         let options = [
             ("vo","libmpv"),("config","no"),("load-scripts","no"),
+            ("video-timing-offset","0"),
             ("audio","no"),("sub","no"),("pause","yes"),("osc","no"),
             ("terminal","no"),("ytdl","no"),("vd-lavc-threads","2"),
             ("vd-lavc-fast","yes"),("vd-lavc-skiploopfilter","all"),
