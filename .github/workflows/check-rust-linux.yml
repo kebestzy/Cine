@@ -58,6 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build-rust-linux-app/metadata
+          git config --global --add safe.directory "$PWD"
           cp rust/Cargo.lock build-rust-linux-app/Cargo.lock
           {
             date -u --iso-8601=seconds

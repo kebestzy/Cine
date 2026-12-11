@@ -459,7 +459,7 @@ impl CineWindow {
         if !ctx.settings.boolean("auto-window-resize")||self.is_maximized()||self.is_fullscreen(){return;}
         let (Some(width),Some(height))=(params["dw"].as_f64(),params["dh"].as_f64())else{return};
         if width<=0.0||height<=0.0{return;}
-        let monitor=self.surface().and_then(|surface|self.display().monitor_at_surface(&surface));
+        let monitor=self.surface().and_then(|surface|gtk::prelude::RootExt::display(self).monitor_at_surface(&surface));
         let (max_width,max_height)=monitor.map(|m|{let r=m.geometry();(r.width() as f64*0.85,r.height() as f64*0.85)}).unwrap_or((1200.0,800.0));
         let fit=(max_width/width).min(max_height/height).min(1.0);
         self.set_default_size((width*fit).round().max(332.0) as i32,(height*fit).round().max(187.0) as i32);
