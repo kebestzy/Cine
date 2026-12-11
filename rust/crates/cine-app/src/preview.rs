@@ -23,6 +23,7 @@ impl Preview {
             ("demuxer-readahead-secs","0"),("demuxer-max-bytes","128KiB"),
             ("hr-seek","no"),("hwdec",if hwdec{"auto"}else{"no"}),
         ].into_iter().map(|(key,value)|(key.into(),value.into())).collect();
+        crate::ensure_c_numeric_locale();
         let (player,events)=cine_mpv::Player::new(options)?;
         let pending=Rc::new(Cell::new(None));
         let seeking=Rc::new(Cell::new(false));

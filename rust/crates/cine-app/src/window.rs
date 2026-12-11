@@ -137,6 +137,7 @@ impl CineWindow {
             ("save-position-on-quit".into(),if settings.boolean("save-video-position") {"yes"} else {"no"}.into()),
         ]);
         if let Some(path) = screenshots { options.push(("screenshot-directory".into(),path.to_string_lossy().into_owned())); }
+        crate::ensure_c_numeric_locale();
         let (player, events) = cine_mpv::Player::new(options)?;
         // All Rust windows share one serialized history writer.
         player.set("save-watch-history", "no");

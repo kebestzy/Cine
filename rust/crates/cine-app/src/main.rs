@@ -14,6 +14,28 @@ use std::{cell::Cell, fs::OpenOptions, io::Write, rc::Rc};
 
 const APP_ID: &str = "io.github.diegopvlk.Cine";
 
+#[cfg(windows)]
+extern "C" {
+    fn setlocale(category: std::ffi::c_int, locale: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+}
+
+/// libmpv's `mpv_create()` rejects any non-C `LC_NUMERIC` locale. GTK/GLib
+/// initialization may reset the locale after `main()` runs, so call this
+/// immediately before creating a player. On Windows the UCRT category value
+/// for `LC_NUMERIC` is 4, unlike the POSIX value used by gettext-rs.
+pub(crate) fn ensure_c_numeric_locale() {
+    #[cfg(windows)]
+    unsafe {
+        if setlocale(4, b"C\0".as_ptr().cast()).is_null() {
+            log("Failed to set C numeric locale required by libmpv");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcNumeric, "C");
+    }
+}
+
 pub fn log(message: &str) {
     let (config, _) = context::paths();
     let _ = std::fs::create_dir_all(&config);
@@ -27,8 +49,7 @@ fn main() -> glib::ExitCode {
     if std::env::var_os("GSK_RENDERER").is_none() { std::env::set_var("GSK_RENDERER", "gl"); }
     let (_, data) = context::paths();
     let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcAll, "");
-    // libmpv's mpv_create() rejects any non-C LC_NUMERIC locale.
-    let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcNumeric, "C");
+    ensure_c_numeric_locale();
     let _ = gettextrs::bindtextdomain("cine", data.join("locale"));
     let _ = gettextrs::bind_textdomain_codeset("cine", "UTF-8");
     let _ = gettextrs::textdomain("cine");
