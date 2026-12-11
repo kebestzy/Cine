@@ -24,8 +24,11 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+
 step("import Gtk/Gdk/Adw/Gio")
-from gi.repository import Adw, Gdk, Gio, GObject, Gtk
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GObject, Gtk, Pango
 
 step(f"versions: gtk {Gtk.MAJOR_VERSION}.{Gtk.MINOR_VERSION}.{Gtk.MICRO_VERSION}, "
      f"adw {Adw.MAJOR_VERSION}.{Adw.MINOR_VERSION}.{Adw.MICRO_VERSION}")
@@ -34,6 +37,9 @@ step(f"Adw.Dialog gtype -> {GObject.type_name(Adw.Dialog.__gtype__)}")
 step(f"Adw.Application gtype -> {GObject.type_name(Adw.Application.__gtype__)}")
 step(f"Adw.AboutDialog gtype -> {GObject.type_name(Adw.AboutDialog.__gtype__)}")
 step(f"Adw.ShortcutsDialog gtype -> {GObject.type_name(Adw.ShortcutsDialog.__gtype__)}")
+step(f"landmarks: Gtk.Window {GObject.type_name(Gtk.Window.__gtype__)}, "
+     f"Pango.Font {GObject.type_name(Pango.Font.__gtype__)}, "
+     f"GdkPixbuf.Pixbuf {GObject.type_name(GdkPixbuf.Pixbuf.__gtype__)}")
 step(f"Gtk.ApplicationWindow gtype -> {GObject.type_name(Gtk.ApplicationWindow.__gtype__)}")
 
 step("register gresource")

@@ -117,14 +117,25 @@ echo "==> collecting dependent DLLs"
 declare -A HAVE=()
 TODO=()
 
-seed() { [ -e "$1" ] && TODO+=("$1") || true; }
+seed() {
+    [ -e "$1" ] || return 0
+    local base
+    base=$(basename "$1")
+    cp -n "$1" "$DIST/bin/" 2>/dev/null || true
+    [ -n "${HAVE[$base]:-}" ] && return 0
+    HAVE[$base]=1
+    TODO+=("$1")
+}
 
 seed "$PREFIX/bin/python.exe"
 seed "$PREFIX/bin/pythonw.exe"
 for f in "$PREFIX"/bin/python3*.dll "$PREFIX"/bin/libpython3*.dll; do seed "$f"; done
 for f in "$PREFIX"/bin/libmpv*.dll; do seed "$f"; done
 # GTK/Adw are dlopened via typelib metadata, so they are not imports of _gi.pyd.
-for f in "$PREFIX"/bin/libgtk-4*.dll "$PREFIX"/bin/libadwaita-1*.dll; do seed "$f"; done
+for f in "$PREFIX"/bin/libgtk-4*.dll "$PREFIX"/bin/libadwaita-1*.dll \
+         "$PREFIX"/bin/libgdk_pixbuf-2.0*.dll "$PREFIX"/bin/libpangocairo-1.0*.dll; do
+    seed "$f"
+done
 for f in "$PREFIX/lib/$PYVER"/site-packages/gi/*.pyd; do seed "$f"; done
 for f in "$PREFIX"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do seed "$f"; done
 
