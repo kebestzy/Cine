@@ -46,6 +46,9 @@ mod imp {
         pub closing: Cell<bool>,
         pub remaining: Cell<bool>,
         pub pending: RefCell<Vec<String>>,
+        pub hide_ui: RefCell<Option<glib::SourceId>>,
+        pub pointer_over_controls: Cell<bool>,
+        pub single_click: RefCell<Option<glib::SourceId>>,
         pub hold: RefCell<Option<glib::SourceId>>,
         pub speed_before_hold: Cell<f64>,
         pub holding: Cell<bool>,
@@ -73,6 +76,8 @@ mod imp {
     }
     impl ObjectImpl for CineWindow {
         fn dispose(&self) {
+            if let Some(source) = self.hide_ui.borrow_mut().take() { source.remove(); }
+            if let Some(source) = self.single_click.borrow_mut().take() { source.remove(); }
             if let Some(source) = self.hold.borrow_mut().take() { source.remove(); }
             self.preview.borrow_mut().take();
             if let Some(video) = self.video.borrow_mut().take() { video.release(); }
@@ -126,6 +131,9 @@ impl CineWindow {
             ("slang".into(),settings.string("subtitle-languages").to_string()),
             ("alang".into(),settings.string("audio-languages").to_string()),
             ("hwdec".into(),if settings.boolean("hwdec") {"auto"} else {"no"}.into()),
+            ("auto-window-resize".into(),if settings.boolean("auto-window-resize") {"yes"} else {"no"}.into()),
+            ("sub-back-color".into(),settings.string("subtitle-bg-color").to_string()),
+            ("sub-border-style".into(),if settings.boolean("subtitle-bg") {"background-box"} else {"outline-and-shadow"}.into()),
             ("save-position-on-quit".into(),if settings.boolean("save-video-position") {"yes"} else {"no"}.into()),
         ]);
         if let Some(path) = screenshots { options.push(("screenshot-directory".into(),path.to_string_lossy().into_owned())); }
@@ -375,7 +383,10 @@ impl CineWindow {
         self.connect_is_active_notify(move|win|{if !win.is_active(){if let Some(win)=weak.upgrade(){win.release_space(false);}}});
         let motion=gtk::EventControllerMotion::new();
         let weak=self.downgrade();
-        motion.connect_motion(move|_,_,_|{if let Some(win)=weak.upgrade(){win.imp().revealer_ui.set_reveal_child(true);}});
+        motion.connect_motion(move|_,_,y|{if let Some(win)=weak.upgrade(){
+            win.imp().pointer_over_controls.set(y<70.0||y>win.height() as f64-150.0);
+            win.show_controls();
+        }});
         imp.video_overlay.add_controller(motion);
         let click=gtk::GestureClick::new();
         click.set_button(0);
@@ -387,8 +398,21 @@ impl CineWindow {
             if y<65.0||(imp.controls_box.is_visible()&&y>win.height() as f64-140.0){return;}
             if let Some(ctx)=win.context(){
                 match gesture.current_button(){
-                    1 if count==2=>win.action("fullscreen"),
-                    1=>if ctx.settings.int("left-click")<2{ctx.command(&["cycle","pause"]);},
+                    1 if count==2=>{
+                        if let Some(source)=imp.single_click.borrow_mut().take(){source.remove();}
+                        win.action("fullscreen");
+                    },
+                    1 if ctx.settings.int("left-click")<2=>{
+                        if let Some(source)=imp.single_click.borrow_mut().take(){source.remove();}
+                        let weak=win.downgrade();
+                        *imp.single_click.borrow_mut()=Some(glib::timeout_add_local_once(std::time::Duration::from_millis(250),move||{
+                            if let Some(win)=weak.upgrade(){win.imp().single_click.borrow_mut().take();if let Some(ctx)=win.context(){ctx.command(&["cycle","pause"]);}}
+                        }));
+                    },
+                    1=>ctx.command(&["keypress","MBTN_LEFT"]),
+                    2=>ctx.command(&["keypress","MBTN_MID"]),
+                    8=>ctx.command(&["keypress","MBTN_BACK"]),
+                    9=>ctx.command(&["keypress","MBTN_FORWARD"]),
                     3 if ctx.settings.int("right-click")==1=>{imp.context_popover_menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32,y as i32,1,1)));imp.context_popover_menu.popup();},
                     3 if ctx.settings.int("right-click")==0=>ctx.command(&["cycle","pause"]),
                     _=>{}
@@ -408,6 +432,38 @@ impl CineWindow {
         });
         self.add_controller(drop);
     }
+    fn show_controls(&self){
+        self.set_cursor_from_name(None);
+        self.imp().revealer_ui.set_reveal_child(true);
+        if let Some(source)=self.imp().hide_ui.borrow_mut().take(){source.remove();}
+        let weak=self.downgrade();
+        *self.imp().hide_ui.borrow_mut()=Some(glib::timeout_add_local_once(std::time::Duration::from_secs(2),move||{
+            let Some(win)=weak.upgrade()else{return};
+            win.imp().hide_ui.borrow_mut().take();
+            let idle=win.context().is_none_or(|ctx|ctx.value("idle-active").as_bool()!=Some(false));
+            fn menu_open(widget:&gtk::Widget)->bool{
+                if widget.downcast_ref::<gtk::MenuButton>().is_some_and(|button|button.is_active()){return true;}
+                let mut child=widget.first_child();
+                while let Some(value)=child{child=value.next_sibling();if menu_open(&value){return true;}}
+                false
+            }
+            if !idle&&!win.imp().pointer_over_controls.get()&&!menu_open(win.imp().revealer_ui.upcast_ref())&&!win.imp().context_popover_menu.is_visible(){
+                win.imp().revealer_ui.set_reveal_child(false);
+                if let Some(preview)=win.imp().preview.borrow().as_ref(){preview.hide();}
+                if win.is_fullscreen(){win.set_cursor_from_name(Some("none"));}
+            }
+        }));
+    }
+    fn resize_for_video(&self,params:&serde_json::Value){
+        let Some(ctx)=self.context()else{return};
+        if !ctx.settings.boolean("auto-window-resize")||self.is_maximized()||self.is_fullscreen(){return;}
+        let (Some(width),Some(height))=(params["dw"].as_f64(),params["dh"].as_f64())else{return};
+        if width<=0.0||height<=0.0{return;}
+        let monitor=self.surface().and_then(|surface|self.display().monitor_at_surface(&surface));
+        let (max_width,max_height)=monitor.map(|m|{let r=m.geometry();(r.width() as f64*0.85,r.height() as f64*0.85)}).unwrap_or((1200.0,800.0));
+        let fit=(max_width/width).min(max_height/height).min(1.0);
+        self.set_default_size((width*fit).round().max(332.0) as i32,(height*fit).round().max(187.0) as i32);
+    }
     fn release_space(&self,toggle:bool){
         if let Some(source)=self.imp().hold.borrow_mut().take(){source.remove();if toggle{if let Some(ctx)=self.context(){ctx.command(&["cycle","pause"]);}}}
         if self.imp().holding.replace(false){if let Some(ctx)=self.context(){ctx.set("speed",&self.imp().speed_before_hold.get().to_string());}}
@@ -420,7 +476,7 @@ impl CineWindow {
         match name{
             "pause"=>imp.play_pause_btn.set_icon_name(if value.as_bool().unwrap_or(false){"cine-playback-start-symbolic"}else{"cine-playback-pause-symbolic"}),
             "idle-active"=>{let idle=value.as_bool().unwrap_or(true);imp.start_page.set_visible(idle);imp.controls_box.set_visible(!idle);},
-            "media-title"=>{let title=value.as_str().unwrap_or("Cine");self.set_title(Some(title));imp.title_widget.set_title(title);},
+            "media-title"=>{let title=value.as_str().unwrap_or("Cine");self.set_title(Some(title));imp.title_widget.set_title(title);imp.title_widget.set_visible(!title.is_empty()&&title!="Cine");},
             "duration"=>{imp.video_progress_scale.set_range(0.0,value.as_f64().unwrap_or(1.0).max(1.0));self.update_time();},
             "time-pos"=>{if !imp.dragging.get(){imp.video_progress_scale.set_value(value.as_f64().unwrap_or(0.0));}self.update_time();},
             "volume"=>{let volume=value.as_f64().unwrap_or(100.0);imp.volume_scale.set_value(volume);let _=ctx.settings.set_int("volume",volume as i32);},
@@ -430,6 +486,7 @@ impl CineWindow {
             "chapter-list"=>self.update_chapters(&value),
             "path"=>{self.imp().preview.borrow_mut().take();},
             "playlist"|"playlist-pos"=>{let position=ctx.value("playlist-pos").as_i64().unwrap_or(-1);let len=ctx.value("playlist").as_array().map_or(0,|v|v.len());imp.previous_btn.set_sensitive(position>0);imp.next_btn.set_sensitive(position>=0&&(position as usize)+1<len);},
+            "video-out-params"=>self.resize_for_video(&value),
             "video-params"=>imp.audio_only_icon.set_visible(value.is_null()),
             "fullscreen"=>if value.as_bool().unwrap_or(false){self.fullscreen()}else{self.unfullscreen()},
             _=>{}
@@ -489,6 +546,7 @@ impl CineWindow {
         if self.imp().closing.replace(true){return;}
         self.release_space(false);
         if let Some(ctx)=self.context(){
+            if ctx.settings.boolean("save-session") { ctx.persist_session(false); }
             let _=ctx.settings.set_boolean("is-maximized",self.is_maximized());
             if ctx.settings.boolean("save-video-position"){ctx.command(&["write-watch-later-config"]);}
             self.imp().preview.borrow_mut().take();

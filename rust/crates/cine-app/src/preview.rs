@@ -29,9 +29,7 @@ impl Preview {
         let ready=Rc::new(Cell::new(false));
         let initial_player=player.clone();
         let initial_path=path.clone();
-        let is_ready=ready.clone();
         let video=crate::video::Video::new(player.clone(),move||{
-            is_ready.set(true);
             initial_player.command(&["loadfile",&initial_path,"replace"]);
         },|error|crate::log(&format!("Thumbnail: {error}")));
         video.area.set_size_request(240,135);
@@ -42,6 +40,7 @@ impl Preview {
         glib::spawn_future_local(async move{
             while let Ok(event)=events.recv().await{
                 match event{
+                    cine_mpv::Event::FileLoaded=>{alive.set(true);busy.set(false);flush(&worker,&queued,&busy,&alive);}
                     cine_mpv::Event::Property{name,value} if name=="seeking"=>{
                         if value.as_bool()==Some(false){busy.set(false);flush(&worker,&queued,&busy,&alive);}
                     }

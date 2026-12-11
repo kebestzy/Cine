@@ -45,22 +45,18 @@ impl UiContext {
         self.window.present();
     }
     pub fn save_session(&self) {
+        self.persist_session(true);
+    }
+    pub fn persist_session(&self, notify: bool) {
         let entries = self.value("playlist").as_array().cloned().unwrap_or_default();
-        let mut output = String::new();
-        if !entries.is_empty() {
-            output.push_str("#EXTM3U\n");
-            for item in entries {
-                let Some(path) = item["filename"].as_str() else { continue };
-                let title = item["title"].as_str().unwrap_or(path);
-                output.push_str(&format!("#EXTINF:-1,{}\n{}\n", title.replace(['\r', '\n'], " "), path));
-            }
-        }
+        let entries: Vec<cine_core::PlaylistEntry> = entries.into_iter().filter_map(|item|serde_json::from_value(item).ok()).collect();
+        let output = if entries.is_empty() { String::new() } else { cine_core::export_m3u(&entries) };
         let directory = self.config_dir.join("last-playlist");
         if let Err(error) = std::fs::create_dir_all(&directory).and_then(|_| std::fs::write(directory.join("last-playlist.m3u8"), output)) {
             self.toast(&format!("Could not save session: {error}"));
         } else {
             self.command(&["write-watch-later-config"]);
-            self.toast(&gettextrs::gettext("Session Saved"));
+            if notify { self.toast(&gettextrs::gettext("Session Saved")); }
         }
     }
     pub fn clear_session(&self) {

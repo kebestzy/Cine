@@ -1,0 +1,119 @@
+name: Check Rust Linux
+
+on:
+  push:
+    branches: [rust-rewrite]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-rust-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-app:
+    name: Linux full Rust app (Arch Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Ubuntu's native GTK/adwaita are too old for cine-app. Arch ships the
+    # development headers and mpv.pc in its official mpv package, without an
+    # additional repository. Keep the rolling image and packages in sync.
+    container:
+      image: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build-rust-linux-app/target
+      CINE_RESOURCE_FILE: ${{ github.workspace }}/build-rust-linux-app/resources/cine.gresource
+      GSETTINGS_SCHEMA_DIR: ${{ github.workspace }}/build-rust-linux-app/schemas
+      GSETTINGS_BACKEND: memory
+      GDK_BACKEND: x11
+      GSK_RENDERER: cairo
+      # GLArea still needs GL; retain it and use Mesa software rendering.
+      LIBGL_ALWAYS_SOFTWARE: '1'
+
+    steps:
+      # Install git before checkout so it uses git rather than archive fallback.
+      # Store installation output outside the checkout, which cleans its path.
+      - name: Install current native dependencies and Rust in the container
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP"
+          pacman -Syu --noconfirm --needed \
+            base-devel rust gtk4 libadwaita mpv blueprint-compiler \
+            gettext libxml2 glib2-devel git pkgconf dbus \
+            xorg-server-xvfb xorg-xauth mesa \
+            2>&1 | tee "$RUNNER_TEMP/cine-linux-install.log"
+
+      - uses: actions/checkout@v4
+
+      - name: Record platform versions and enforce native requirements
+        run: |
+          set -euo pipefail
+          mkdir -p build-rust-linux-app/metadata
+          cp rust/Cargo.lock build-rust-linux-app/Cargo.lock
+          {
+            date -u --iso-8601=seconds
+            git rev-parse HEAD
+            uname -a
+            # The container userspace is Arch; uname reports the Ubuntu host kernel.
+            source /etc/os-release
+            printf 'Container: %s\n' "$PRETTY_NAME"
+            rustc -vV
+            cargo -V
+            blueprint-compiler --version
+            for library in gtk4 libadwaita-1 mpv glib-2.0; do
+              printf '%s: ' "$library"
+              pkg-config --modversion "$library"
+            done
+            # mpv.pc versions the client API, not the mpv application release.
+            pacman -Q
+            pkg-config --atleast-version=4.20 gtk4
+            pkg-config --atleast-version=1.8 libadwaita-1
+          } 2>&1 | tee build-rust-linux-app/metadata/platform-versions.log
+
+      - name: Compile resources and GSettings schemas
+        run: |
+          set -euo pipefail
+          {
+            bash build-aux/rust/compile-resources.sh build-rust-linux-app/resources
+            mkdir -p "$GSETTINGS_SCHEMA_DIR"
+            # Include installed schema/enum definitions before compiling Cine's schema.
+            cp /usr/share/glib-2.0/schemas/*.xml "$GSETTINGS_SCHEMA_DIR/"
+            cp data/io.github.diegopvlk.Cine.gschema.xml "$GSETTINGS_SCHEMA_DIR/"
+            glib-compile-schemas --strict "$GSETTINGS_SCHEMA_DIR"
+          } 2>&1 | tee build-rust-linux-app/metadata/compile-resources.log
+
+      - name: Check the full app including Linux MPRIS integration
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          cargo check --locked -p cine-app \
+            2>&1 | tee ../build-rust-linux-app/metadata/cargo-check.log
+
+      - name: Test core, mpv and app history under Xvfb
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x720x24 +extension GLX' \
+            cargo test --locked --workspace \
+            2>&1 | tee ../build-rust-linux-app/metadata/cargo-test.log
+
+      - name: Upload Linux diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cine-Rust-Linux-app-check-metadata
+          path: |
+            ${{ runner.temp }}/cine-linux-install.log
+            build-rust-linux-app/metadata/
+            build-rust-linux-app/Cargo.lock
+          if-no-files-found: warn
+          retention-days: 30
