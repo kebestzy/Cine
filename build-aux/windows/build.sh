@@ -134,7 +134,7 @@ while [ "${#TODO[@]}" -gt 0 ]; do
     while IFS= read -r line; do
         dll=$(printf '%s' "$line" | sed -n 's|^.*=> \(.*\) (0x[0-9a-fA-F]*)$|\1|p')
         case "$dll" in
-            "$PREFIX"/bin/*.dll) ;;
+            "$PREFIX"/bin/*.dll|"$PREFIX"/lib/*.dll|"$PREFIX"/lib/*/*.dll) ;;
             *) continue ;;
         esac
         base=$(basename "$dll")
@@ -145,6 +145,29 @@ while [ "${#TODO[@]}" -gt 0 ]; do
     done < <(ldd "$target" 2>/dev/null || true)
 done
 echo "    ${#HAVE[@]} DLLs from ldd closure + seeded GTK/Adw/pixbuf libs"
+
+# --------------------------------------------------- dependency closure check
+echo "==> verifying nothing still resolves from the MSYS2 prefix"
+LEAKS=0
+while IFS= read -r f; do
+    while IFS= read -r line; do
+        case "$line" in
+            *"not found"*)
+                echo "    MISSING: $(basename "$f") -> $line"
+                LEAKS=$((LEAKS + 1))
+                ;;
+            *"=> $PREFIX/"*)
+                echo "    LEAK: $(basename "$f") -> $line"
+                LEAKS=$((LEAKS + 1))
+                ;;
+        esac
+    done < <(PATH="$DIST/bin" ldd "$f" 2>/dev/null || true)
+done < <(find "$DIST" -type f \( -name '*.dll' -o -name '*.pyd' -o -name '*.exe' \))
+if [ "$LEAKS" -gt 0 ]; then
+    echo "    $LEAKS unresolved dependencies (see above)"
+else
+    echo "    closure clean"
+fi
 
 # --------------------------------------------------------------------- launcher
 echo "==> building launcher"
