@@ -13,6 +13,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 set -euo pipefail
+shopt -s nullglob
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PREFIX="${MINGW_PREFIX:?run this inside an MSYS2 UCRT64 (or MINGW64) shell}"
@@ -76,16 +77,26 @@ echo "==> bundling python runtime ($PYVER)"
 
 cp -r "$PYSTDLIB" "$DIST/lib/$PYVER"
 cp "$PREFIX/bin/python.exe" "$PREFIX/bin/pythonw.exe" "$DIST/bin/"
-cp "$PREFIX"/bin/python3*.dll "$DIST/bin/"
+for dll in "$PREFIX"/bin/python3*.dll "$PREFIX"/bin/libpython3*.dll; do
+    cp "$dll" "$DIST/bin/"
+done
 
 # Typelibs: Adw/Gtk4/Gdk4/Gio/... introspection data.
 cp -r "$PREFIX/lib/girepository-1.0" "$DIST/lib/"
-[ -d "$PREFIX/lib/gio/modules" ] && cp -r "$PREFIX/lib/gio/modules" "$DIST/lib/gio/" 2>/dev/null || true
+if [ -d "$PREFIX/lib/gio/modules" ]; then
+    mkdir -p "$DIST/lib/gio"
+    cp -r "$PREFIX/lib/gio/modules" "$DIST/lib/gio/"
+fi
 
 # Icons, GTK data, fonts config.
 cp -r "$PREFIX/share/icons" "$DIST/share/"
-[ -d "$PREFIX/share/gtk-4.0" ] && cp -r "$PREFIX/share/gtk-4.0" "$DIST/share/" || true
-[ -d "$PREFIX/etc/fonts" ] && { mkdir -p "$DIST/etc"; cp -r "$PREFIX/etc/fonts" "$DIST/etc/"; } || true
+if [ -d "$PREFIX/share/gtk-4.0" ]; then
+    cp -r "$PREFIX/share/gtk-4.0" "$DIST/share/"
+fi
+if [ -d "$PREFIX/etc/fonts" ]; then
+    mkdir -p "$DIST/etc"
+    cp -r "$PREFIX/etc/fonts" "$DIST/etc/"
+fi
 
 # GdkPixbuf loaders (SVG covers our symbolic icons).
 cp -r "$PREFIX/lib/gdk-pixbuf-2.0" "$DIST/lib/"
