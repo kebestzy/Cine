@@ -234,7 +234,8 @@ unsafe fn navigate_tab(&self,reverse:bool){
 fn has_chapter_menu(&self)->bool{self.value("chapter-list").as_array().is_some_and(|v|!v.is_empty())||self.value("edition-list").as_array().is_some_and(|v|v.len()>1)}
 unsafe fn update_control_states(&self){
     let playlist=self.value("playlist");let count=playlist.as_array().map_or(0,Vec::len)as i64;let position=self.value("playlist-pos").as_i64().unwrap_or(-1);
-    for (id,enabled) in [(PREV,position>0),(NEXT,position>=0&&position+1<count),(SEEK,self.duration.is_finite()&&self.duration>0.),(CHAPTER,self.has_chapter_menu()),(AUDIO,self.value("track-list").as_array().is_some_and(|v|v.iter().any(|t|t["type"]=="audio"))),(VIDEO,self.value("track-list").as_array().is_some_and(|v|v.iter().any(|t|t["type"]=="video"&&t["albumart"]!=true)))]{
+    let looping=count>1&&position>=0&&!matches!(self.value("loop-playlist"),Value::Null|Value::Bool(false))&&self.value("loop-playlist")!="no";
+    for (id,enabled) in [(PREV,looping||position>0),(NEXT,looping||(position>=0&&position+1<count)),(SEEK,self.duration.is_finite()&&self.duration>0.),(CHAPTER,self.has_chapter_menu()),(AUDIO,self.value("track-list").as_array().is_some_and(|v|v.iter().any(|t|t["type"]=="audio"))),(VIDEO,self.value("track-list").as_array().is_some_and(|v|v.iter().any(|t|t["type"]=="video"&&t["albumart"]!=true)))]{
         let hwnd=self.item(id);if unsafe{IsWindowEnabled(hwnd)}!=(enabled as i32){unsafe{EnableWindow(hwnd,enabled as i32);InvalidateRect(hwnd,null(),0);}}
     }
     // Subtitles stays enabled so an external subtitle can always be added.

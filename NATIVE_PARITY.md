@@ -93,6 +93,10 @@ The a0a163d 240-step synthetic harness found 1 move step and 237 resize steps la
 
 Built 761b72b passed 16 real subtitle/edition/chapter/URL checks against a generated two-edition Matroska and an external SRT. A separate localhost test passed direct HTTP playback, bundled yt-dlp HTML extraction, resolved stream identity and shutdown (five checks); this does not establish compatibility with every remote website. Built 6a106a8 reduced move CPU from 3.922 to 1.062 seconds with zero late steps. Resize improved from 5.162 to 4.238 seconds but still missed the intended schedule in 176 steps. The next small correction stops requesting synchronous host repaint inside its borrowed WM_SIZE layout; video surface dimensions still update immediately. It needs built acceptance.
 
+## Playlist boundary follow-up
+
+Python GTK enables both Previous and Next at playlist boundaries when playlist looping is active. Native was still disabling them at those boundaries. The source correction includes the effective loop policy in enabled state; a runtime regression will check the first/last controls, actual wrap in both directions, and restoration of the nonlooping boundary state.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.
