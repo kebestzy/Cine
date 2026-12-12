@@ -205,11 +205,14 @@ impl Dialog {
             if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==FIELD_LABEL+n||c.id==FIRST_FIELD+n){ShowWindow(c.hwnd,SW_HIDE);continue;}
             if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==PICK_FIELD+n){x=right-88;y=self.reflow_y(c.y)-self.scroll+6;w=34;h=34;}
             if compact&&c.id==0{x=58;w=(right-116-x).max(40);}
-            MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),1);
+            if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==PICK_FIELD+n){SetWindowPos(c.hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+            if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len(){SetWindowPos(c.hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
+            MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),0);
             // Child windows otherwise paint over the fixed header when scrolled.
             // A region clips pixels while retaining visible/tab-stop semantics.
             let clip=CreateRectRgn(0,scale((52-y).clamp(0,h.max(0))),scale(w.max(1)),scale(h));
             if SetWindowRgn(c.hwnd,if c.id==CLOSE{null_mut()}else{clip},1)==0 || c.id==CLOSE {DeleteObject(clip);}
+            InvalidateRect(c.hwnd,null(),1);
         }self.sync_resets();
     }
     pub(super) unsafe fn paint_surface(&mut self){

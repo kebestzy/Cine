@@ -28,7 +28,7 @@ The runtime executable SHA256 is `d4db99da6bababac273f615f82f3492a93f4d7730be2c7
 | Options | Aspect/crop/rotate/flip/zoom/image/delays/speed/reset | 28 checks pass including unrelated filter preservation, live numeric values, reset and invalid NaN rejection |
 | Session/config | mpv.conf/input.conf, playlist save/clear/restore, watch-later ownership | 17 feature and 11 session/preview checks pass with sandboxed settings/state |
 | Input | Accelerators, mpv forwarding, Space hold, clicks/wheel, focus-safe editing | Five keyboard and broader feature/window checks pass; broader physical gesture and accessibility acceptance remains |
-| Other playback | Screenshot, URL/yt-dlp, multiwindow, inhibit, audio/loading/feedback | Features and seven instance checks pass; direct HTTP/yt-dlp covered on 761b72b as described below |
+| Other playback | Screenshot, URL/yt-dlp, multiwindow, inhibit, audio/loading/feedback | Features and seven instance checks pass; direct HTTP/yt-dlp covered on 8ed5403 as described below |
 | Preview | Local second paused D3D11 core, latest seek, timestamp/chapter, idle release | Session/preview lifecycle checks pass including URI, idle release/recreation and owner drain |
 | Languages | Existing catalogs, usable catalog fallback and RTL | Indonesian, Arabic, zz:id and zz:ar checks pass; exhaustive translated layouts remain unverified |
 | Distribution | Self-contained ZIP and independent per-user installer, assets/licenses, Unicode/system-PATH relocation | Full-package CRC/SHA256/manifests, relocated smoke and disposable installer/uninstaller/preservation checks pass |
@@ -67,7 +67,7 @@ Popup/modal event tests inspect actual IPC playback/title or distinct live volum
 
 Options tests use effective mpv semantics: flips use Cine GLSL shaders, and the original aspect reset `no` reads back as -2. Child edit text is read through WM_GETTEXT. These are harness considerations, not application defects.
 
-On `761b72b`, `native-761b72b-tracks-url-v2` passed 16 checks using a genuine generated two-edition Matroska and external SRT: hidden-subtitle selection becomes visible, external subtitle reselection works, edition/chapter choices reflect state, and Open/Add URL normalize supported protocols, bare addresses and Windows paths correctly. `native-761b72b-http-v2` passed five localhost direct HTTP/bundled yt-dlp HTML extraction/resolved-stream/drain checks under system-only PATH. Intervening changes concern movement and playlist loop controls. These suites have not been rerun on 8ed5403 and do not establish support for every remote site. mpv may canonicalize a file URI to a Windows path and wrap extracted streams in EDL.
+On both `761b72b` and `8ed5403`, the tracks/URL suite passed 16 checks using a genuine generated two-edition Matroska and external SRT: hidden-subtitle selection becomes visible, external subtitle reselection works, edition/chapter choices reflect state, and Open/Add URL normalize supported protocols, bare addresses and Windows paths correctly. The HTTP suite passed five localhost direct HTTP/bundled yt-dlp HTML extraction/resolved-stream/drain checks under system-only PATH. Latest exact-package evidence is `native-8ed5403-tracks-url/result.json` and `native-8ed5403-http/result.json`. This does not establish support for every remote site. mpv may canonicalize a file URI to a Windows path and wrap extracted streams in EDL.
 
 ## Matched memory and window behavior
 
@@ -93,8 +93,9 @@ The 1080p input is synthetic H.264 testsrc2, not a real film/HDR/4K test. Viewpo
 | a0a163d | 4.000 / 1 / 3.922 | 5.162 / 237 / 4.484 |
 | 6a106a8 | 4.001 / 0 / 1.062 | 4.238 / 176 / 3.938 |
 | f9a3425 | 4.000 / 0 / 1.031 | 4.093 / 182 / 3.828 |
+| 8ed5403 | 4.000 / 0 / 0.906 | 4.132 / 232 / 3.375 |
 
-WM_MOVE now relocates existing surfaces without rebuilding control layout, unchanged child geometry is skipped, row visibility changes only when needed, and host resize avoids synchronous repaint under the App borrow. Resize still misses the intended schedule on many steps. 8ed5403 changes only playlist loop availability; its broad playback/window checks passed, but the synthetic movement benchmark was last run on f9a3425.
+WM_MOVE now relocates existing surfaces without rebuilding control layout, unchanged child geometry is skipped, row visibility changes only when needed, and host resize avoids synchronous repaint under the App borrow. Resize still misses the intended schedule on many steps. Its broad playback/window checks and movement clean exit passed; the synthetic resize schedule still misses the budget.
 
 ## Complete package verification
 
@@ -109,7 +110,9 @@ Native run `48964106618`, outer artifact size 181,086,954 bytes:
 
 Portable runtime: `D:/Cine/Cine-Native-48964106618/Cine-Native-Experiment/`. Package files: `D:/Cine/artifacts/native-48964106618-packages/`. Native associations use their own CineNative.Video ProgID and installer identity; GTK distribution remains available.
 
-## Dialog appearance follow-up (awaiting build acceptance)
+## Dialog appearance follow-up
+
+Built `20df1d7` (native run `48967217859`) passed compilation/smoke. Focused runtime checks confirmed body-matched button backing, one Subtitle Background label and same-row swatch at normal/narrow widths. A real WindowFromPoint assertion failed: the overlapping switch row retained pointer priority over the swatch. The follow-up raises the named swatch/help children and defers repaint until the new clipping region is applied. This correction needs a new built run. The initial focused test and captures are retained at `native-20df1d7-dialog-visual`; it is not a fully passing acceptance result.
 
 A bounded comparison of current Blueprint/CSS and built captures identified and corrected four concrete differences: Add URL now shares the actual HWND title mapping with its painted header; Preferences paints row separators and subdued help, centering switches in complete rows; Subtitle Background uses one switch/swatch row while retaining both settings and handlers; dialog button backing follows its actual body/card surface instead of leaving popover-colored rectangles. Options uses the CSS popover surface, and preference card color composites the CSS alpha over the window background. Empty text painting is also skipped before GDI. These source changes need a successful build and focused dialog/settings/color/language acceptance before they are considered validated.
 
