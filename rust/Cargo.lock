@@ -150,6 +150,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cine-win32"
+version = "1.9.3"
+dependencies = [
+ "async-channel",
+ "cine-core",
+ "cine-mpv",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

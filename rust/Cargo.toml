@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/cine-core", "crates/cine-mpv", "crates/cine-app"]
+members = ["crates/cine-core", "crates/cine-mpv", "crates/cine-app", "crates/cine-win32"]
 
 [workspace.package]
 version = "1.9.3"

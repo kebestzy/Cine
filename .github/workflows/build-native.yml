@@ -1,0 +1,158 @@
+name: Build Native Experiment
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'rust/.cargo/**'
+      - 'rust/rust-toolchain*'
+      - 'rust/crates/cine-win32/**'
+      - 'rust/crates/cine-mpv/**'
+      - 'rust/crates/cine-core/**'
+      - 'build-aux/windows/build-native.sh'
+      - '.github/workflows/build-native.yml'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Win32 D3D11 experiment (MSYS2 UCRT64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same qualified UCRT64 Rust/compiler/mpv stack as build-rust.sh.
+      # No Blueprint, GTK UI build tools, launcher or installer steps.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-mpv
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            C:/msys64/home/runner/.cargo/registry
+            build-native-win/target
+          key: native-ucrt64-${{ hashFiles('rust/Cargo.lock', 'rust/**/Cargo.toml') }}
+          restore-keys: native-ucrt64-
+
+      - name: Test native crates and assemble portable experiment
+        run: bash build-aux/windows/build-native.sh
+
+      - name: Smoke test relocated native window and D3D11 initialization
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'build-native-win'
+          $metadata = Join-Path $out 'metadata'
+          $staging = Join-Path $out 'Cine-Native-Experiment'
+          $hidden = Join-Path $out 'Cine-Native-Experiment-original'
+          $relocated = Join-Path $env:RUNNER_TEMP 'Cine Native smoke 日本語'
+          $log = Join-Path $relocated 'native smoke 日本語.log'
+          $savedPath = $env:PATH
+          $hiddenOriginal = $false
+          $process = $null
+          try {
+            if (Test-Path -LiteralPath $relocated) { Remove-Item -LiteralPath $relocated -Recurse -Force }
+            Copy-Item -LiteralPath $staging -Destination $relocated -Recurse
+            Move-Item -LiteralPath $staging -Destination $hidden
+            $hiddenOriginal = $true
+            $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
+            foreach ($name in @('PYTHONPATH', 'PYTHONHOME', 'GI_TYPELIB_PATH', 'GIO_EXTRA_MODULES', 'GTK_PATH', 'FONTCONFIG_FILE', 'FONTCONFIG_PATH', 'GDK_PIXBUF_MODULE_FILE', 'GDK_PIXBUF_MODULEDIR', 'GSETTINGS_SCHEMA_DIR', 'XDG_DATA_DIRS', 'MPV_HOME', 'MPV_CONFIG_DIR', 'CINE_RESOURCE_FILE')) {
+              Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            }
+            # Contract: create native main/video HWNDs and overlay controls,
+            # initialize mpv D3D11 without media, then asynchronously shut down,
+            # drain mpv events, destroy the windows, log completion and exit.
+            # D3D11/DXGI are Windows OS dependencies, never copied from the SDK.
+            $process = Start-Process -FilePath (Join-Path $relocated 'Cine-Native.exe') `
+              -ArgumentList @('--smoke-test', '--log', "`"$log`"") `
+              -WorkingDirectory $env:RUNNER_TEMP -PassThru `
+              -RedirectStandardOutput (Join-Path $metadata 'smoke-stdout.log') `
+              -RedirectStandardError (Join-Path $metadata 'smoke-stderr.log')
+            if (-not $process.WaitForExit(60000)) {
+              & "$env:WINDIR\System32\taskkill.exe" /PID $process.Id /T /F
+              throw 'Native smoke test timed out after 60 seconds'
+            }
+            # Refresh the process state after waiting before reading ExitCode.
+            $process.Refresh()
+            "Exit code: $($process.ExitCode)" | Set-Content (Join-Path $metadata 'smoke-result.txt')
+            if ($process.ExitCode -ne 0) { throw "Native smoke test failed: $($process.ExitCode)" }
+            if (-not (Test-Path -LiteralPath $log) -or -not (Select-String -LiteralPath $log -Quiet -SimpleMatch 'native smoke complete')) {
+              throw 'Native app exited without the native smoke complete log marker'
+            }
+            'Verified native smoke complete marker and exit code 0.' | Add-Content (Join-Path $metadata 'smoke-result.txt')
+          } catch {
+            $_ | Out-String | Add-Content (Join-Path $metadata 'smoke-result.txt')
+            throw
+          } finally {
+            $env:PATH = $savedPath
+            if ($process -and -not $process.HasExited) {
+              & "$env:WINDIR\System32\taskkill.exe" /PID $process.Id /T /F
+            }
+            if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination (Join-Path $metadata 'native-smoke.log') -Force }
+            if ($hiddenOriginal) { Move-Item -LiteralPath $hidden -Destination $staging }
+            Remove-Item -LiteralPath $relocated -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Archive portable experiment and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Include the named portable directory; the executable sits beside DLLs.
+          $archive = 'build-native-win/Cine-Native-Experiment-Windows-x64.zip'
+          Compress-Archive -Path build-native-win/Cine-Native-Experiment -DestinationPath $archive -CompressionLevel Optimal
+          $hash = Get-FileHash -LiteralPath $archive -Algorithm SHA256
+          "$($hash.Hash.ToLower())  $([IO.Path]::GetFileName($hash.Path))" | Set-Content build-native-win/SHA256SUMS -Encoding ascii
+
+      - name: Preserve lockfile and diagnostics even on failure
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force build-native-win/metadata | Out-Null
+          if (Test-Path -LiteralPath rust/Cargo.lock) {
+            Copy-Item -LiteralPath rust/Cargo.lock -Destination build-native-win/Cargo.lock -Force
+            git diff --binary -- rust/Cargo.lock | Set-Content build-native-win/metadata/cargo-lock.patch -Encoding utf8
+          }
+          git status --short | Set-Content build-native-win/metadata/worktree-status.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cine-Native-Experiment-Windows-x64-build-metadata
+          path: |
+            build-native-win/metadata/
+            build-native-win/Cargo.lock
+          if-no-files-found: warn
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Cine-Native-Experiment-Windows-x64
+          path: |
+            build-native-win/Cine-Native-Experiment-Windows-x64.zip
+            build-native-win/SHA256SUMS
+          if-no-files-found: warn
+          retention-days: 30

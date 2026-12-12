@@ -9,6 +9,10 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "client_tests.rs"]
+mod tests;
+
 const RENDERER: u8 = 1;
 const CLOSING: u8 = 2;
 const STOPPED: u8 = 4;
@@ -16,6 +20,79 @@ const COMMAND_BUDGET: usize = 32;
 const EVENT_BUDGET: usize = 64;
 const QUEUE_CAPACITY: usize = 256;
 const WAIT: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+enum Backend {
+    RenderApi,
+    #[cfg(any(windows, test))]
+    NativeWindow(isize),
+}
+
+impl Backend {
+    #[cfg(any(windows, test))]
+    fn native_window(hwnd: isize) -> Result<Self, String> {
+        if hwnd == 0 {
+            return Err("native mpv host HWND must not be zero".into());
+        }
+        Ok(Self::NativeWindow(hwnd))
+    }
+
+    fn allows_renderer(self) -> bool {
+        matches!(self, Self::RenderApi)
+    }
+
+    fn check_renderer(self) -> Result<(), String> {
+        if self.allows_renderer() {
+            Ok(())
+        } else {
+            Err("native window mpv backend cannot acquire a render context lease".into())
+        }
+    }
+
+    fn enforced_options(self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::RenderApi => vec![("vo", "libmpv".into()), ("osc", "no".into())],
+            #[cfg(any(windows, test))]
+            Self::NativeWindow(hwnd) => vec![
+                ("vo", "gpu".into()),
+                ("gpu-api", "d3d11".into()),
+                ("gpu-context", "d3d11".into()),
+                ("wid", hwnd.to_string()),
+                ("osc", "no".into()),
+            ],
+        }
+    }
+}
+
+struct StartupOptions {
+    before_init: Vec<(CString, CString)>,
+    after_config: Vec<(CString, CString)>,
+}
+
+impl StartupOptions {
+    fn new(options: Vec<(String, String)>, backend: Backend) -> Result<Self, String> {
+        let mut before_init: Vec<_> = options.into_iter()
+            .map(|(name, value)| Ok((cstring(&name)?, cstring(&value)?)))
+            .collect::<Result<_, String>>()?;
+        let enforced = backend.enforced_options();
+        // Preserve the render API constructor's original pre-init option order.
+        // Native output must also be constrained before mpv can create a VO.
+        if !backend.allows_renderer() {
+            for (name, value) in &enforced {
+                before_init.push((cstring(name)?, cstring(value)?));
+            }
+        }
+        let after_config = enforced.into_iter()
+            .map(|(name, value)| {
+                // Address native settings through options/ so effective option
+                // values are authoritative even when a property alias differs.
+                let property = if backend.allows_renderer() { name.into() } else { format!("options/{name}") };
+                Ok((cstring(&property)?, cstring(&value)?))
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self { before_init, after_config })
+    }
+}
 
 /// A cheap, thread-safe command sender. No client API calls run on its caller.
 #[derive(Clone)]
@@ -29,6 +106,7 @@ struct Inner {
 }
 
 struct Core {
+    backend: Backend,
     handle: AtomicPtr<c_void>,
     lifecycle: AtomicU8,
     shutdown_notified: AtomicBool,
@@ -80,11 +158,36 @@ impl Player {
     /// after initialization (including mpv.conf), before publishing the handle.
     /// Other configuration policy belongs to the application.
     pub fn new(options: Vec<(String, String)>) -> Result<(Self, Receiver<Event>), String> {
-        let options: Vec<(CString, CString)> = options.into_iter()
-            .map(|(name, value)| Ok((cstring(&name)?, cstring(&value)?)))
-            .collect::<Result<_, String>>()?;
+        Self::new_with_backend(options, Backend::RenderApi)
+    }
+
+    /// Initialize Windows native D3D11 output embedded in a host HWND.
+    ///
+    /// `vo=gpu`, `gpu-api=d3d11`, `gpu-context=d3d11`, `wid=hwnd`, and `osc=no`
+    /// override caller options before initialization and again after config
+    /// loading. No RenderContext is needed or permitted; raw_handle returns null.
+    /// Locale setup remains the caller's responsibility. Zero HWND is rejected.
+    ///
+    /// # Safety
+    /// `hwnd` must identify a valid, live Windows host window. The caller must
+    /// keep it alive until the returned event channel is closed by the worker
+    /// after core termination (drain it until recv returns an error).
+    /// Event::Shutdown only announces that closing has started and is NOT a
+    /// teardown acknowledgement. Dropping/closing the receiver is not one either.
+    /// On startup failure, this method waits for core teardown before returning.
+    #[cfg(windows)]
+    pub unsafe fn new_native_window(
+        options: Vec<(String, String)>,
+        hwnd: isize,
+    ) -> Result<(Self, Receiver<Event>), String> {
+        Self::new_with_backend(options, Backend::native_window(hwnd)?)
+    }
+
+    fn new_with_backend(options: Vec<(String, String)>, backend: Backend) -> Result<(Self, Receiver<Event>), String> {
+        let options = StartupOptions::new(options, backend)?;
         let (events, receiver) = async_channel::unbounded();
         let core = Arc::new(Core {
+            backend,
             handle: AtomicPtr::new(ptr::null_mut()),
             lifecycle: AtomicU8::new(0),
             shutdown_notified: AtomicBool::new(false),
@@ -127,8 +230,12 @@ impl Player {
     /// normal client APIs. This does not acquire a renderer lease. A naked pointer
     /// may be invalidated by concurrent shutdown: use RenderContext::new, which
     /// acquires a lease before reading this pointer. Retaining a Player alone
-    /// does not override an explicit shutdown request.
+    /// does not override an explicit shutdown request. Native window backends
+    /// return null: they never expose a raw renderer capability.
     pub fn raw_handle(&self) -> *mut c_void {
+        if !self.inner.core.backend.allows_renderer() {
+            return ptr::null_mut();
+        }
         self.inner.core.handle.load(Ordering::Acquire)
     }
 
@@ -162,6 +269,7 @@ impl Player {
     }
 
     pub(crate) fn lease_renderer(&self) -> Result<RendererLease, String> {
+        self.inner.core.backend.check_renderer()?;
         self.inner.core.lifecycle.compare_exchange(0, RENDERER, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|state| if state & CLOSING != 0 {
                 "mpv player is shutting down".to_string()
@@ -219,17 +327,18 @@ impl Pending {
     }
 }
 
-fn worker(core: Arc<Core>, commands: mpsc::Receiver<Control>, options: Vec<(CString, CString)>, ready: mpsc::SyncSender<Result<(), String>>) {
+fn worker(core: Arc<Core>, commands: mpsc::Receiver<Control>, options: StartupOptions, ready: mpsc::SyncSender<Result<(), String>>) {
     // All raw handles are local to this thread. Keep destruction outside the
     // panic boundary so an unexpected Rust panic cannot tear down a live GL core.
     let handle = unsafe { ffi::mpv_create() };
     if handle.is_null() {
+        core.events.close();
         let _ = ready.send(Err("mpv_create failed".into()));
         return;
     }
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         initialize(handle, &options)?;
-        let observed = observed_names(&options);
+        let observed = observed_names(&options.before_init);
         observe(handle, &core, &observed);
         core.handle.store(handle, Ordering::Release);
         if ready.send(Ok(())).is_err() {
@@ -238,18 +347,23 @@ fn worker(core: Arc<Core>, commands: mpsc::Receiver<Control>, options: Vec<(CStr
         run(handle, &core, &commands, &observed);
         Ok(())
     }));
-    match result {
-        Ok(Err(error)) => {
-            let _ = ready.send(Err(error));
-        }
+    let mut startup_error = match result {
+        Ok(Err(error)) => Some(error),
         Err(payload) => {
             // A custom panic payload may itself panic in Drop.
             std::mem::forget(payload);
             let message = "mpv client worker panicked".to_string();
-            let _ = ready.send(Err(message.clone()));
-            core.emit(Event::Error(message));
+            core.emit(Event::Error(message.clone()));
+            Some(message)
         }
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => None,
+    };
+    // Preserve the render API constructor's startup error timing. A native
+    // constructor must instead retain the HWND contract through teardown.
+    if core.backend.allows_renderer() {
+        if let Some(error) = startup_error.take() {
+            let _ = ready.send(Err(error));
+        }
     }
     core.close();
     core.notify_shutdown();
@@ -262,11 +376,16 @@ fn worker(core: Arc<Core>, commands: mpsc::Receiver<Control>, options: Vec<(CStr
     core.lifecycle.fetch_or(STOPPED, Ordering::AcqRel);
     unsafe { ffi::mpv_terminate_destroy(handle) };
     core.events.close();
+    // A failed native constructor returns no receiver for teardown acknowledgement.
+    // Only publish its error once the caller can safely release the host HWND.
+    if let Some(error) = startup_error {
+        let _ = ready.send(Err(error));
+    }
 }
 
-fn initialize(handle: *mut c_void, options: &[(CString, CString)]) -> Result<(), String> {
+fn initialize(handle: *mut c_void, options: &StartupOptions) -> Result<(), String> {
     // libmpv copies all option strings during each call.
-    for (name, value) in options {
+    for (name, value) in &options.before_init {
         let result = unsafe { ffi::mpv_set_option_string(handle, name.as_ptr(), value.as_ptr()) };
         if result < 0 {
             return Err(event::error(&format!("option {}", name.to_string_lossy()), result));
@@ -277,10 +396,8 @@ fn initialize(handle: *mut c_void, options: &[(CString, CString)]) -> Result<(),
         return Err(event::error("mpv_initialize", result));
     }
     // Apply after config loading to keep embedding constraints authoritative.
-    // This is still startup, before a GL renderer can exist or media can load.
-    for (name, value) in [("vo", "libmpv"), ("osc", "no")] {
-        let name = cstring(name)?;
-        let value = cstring(value)?;
+    // This is still startup, before publishing either renderer capability.
+    for (name, value) in &options.after_config {
         let result = unsafe { ffi::mpv_set_property_string(handle, name.as_ptr(), value.as_ptr()) };
         if result < 0 {
             return Err(event::error(&format!("embedding option {}", name.to_string_lossy()), result));
