@@ -30,6 +30,9 @@ pub enum Action {
 const CLASS: &str = "Cine.Native.Dialogs.v1";
 const BG: u32 = 0x00060505; // COLORREF: #050506
 const FG: u32 = 0x00e5e5e5;
+const CARD: u32 = 0x002b2b2d;
+const FIELD_BG: u32 = 0x001b1919;
+const WAKE: u32 = WM_APP + 41;
 const LIST: usize = 100;
 const HEADER_ADD: usize = 90;
 const HEADER_SEARCH: usize = 91;
@@ -93,13 +96,13 @@ struct DragRow { id:Option<i64>, path:String, index:usize, x:i32, y:i32, target:
 struct PlaylistRow { index:usize, id:Option<i64>, path:String, title:String, playing:bool }
 struct Dialog {
     hwnd: HWND, owner: HWND, pointer: *const RefCell<Dialog>, snapshot: Snapshot, kind:Kind,
-    brush:HBRUSH, font:HFONT, controls:Vec<Control>, fields:Vec<Field>, actions:Vec<Action>, events:Rc<RefCell<VecDeque<Event>>>,
+    brush:HBRUSH, card_brush:HBRUSH, field_brush:HBRUSH, font:HFONT, controls:Vec<Control>, fields:Vec<Field>, actions:Vec<Action>, events:Rc<RefCell<VecDeque<Event>>>,
     scroll:i32, content_height:i32, dpi:i32, playlist:Vec<PlaylistRow>, rows:Vec<Option<usize>>,
     history:Vec<cine_core::HistoryEntry>, history_rx:Option<mpsc::Receiver<Result<Vec<cine_core::HistoryEntry>,String>>>,
     all:bool, closed:bool, ready:bool,
-    painter:Option<Painter>, groups:Vec<(i32,i32)>, drag:Option<DragRow>, search_open:bool,
+    painter:Option<Painter>, groups:Vec<(i32,i32)>, reflow:Vec<(i32,i32)>, drag:Option<DragRow>, search_open:bool,
 }
-impl Drop for Dialog { fn drop(&mut self) { unsafe { if !self.font.is_null() {DeleteObject(self.font);} if !self.brush.is_null() {DeleteObject(self.brush);} } } }
+impl Drop for Dialog { fn drop(&mut self) { unsafe { if !self.font.is_null() {DeleteObject(self.font);} for brush in [self.brush,self.card_brush,self.field_brush] {if !brush.is_null() {DeleteObject(brush);}} } } }
 struct OwnerGuard { owner:HWND, enabled:bool, focus:HWND }
 impl Drop for OwnerGuard { fn drop(&mut self) { unsafe { if IsWindow(self.owner)!=0 { if self.enabled {EnableWindow(self.owner,1); SetActiveWindow(self.owner);} if IsWindow(self.focus)!=0 {SetFocus(self.focus);} } } } }
 struct ActiveGuard;
@@ -119,30 +122,44 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     if RegisterClassW(&wc)==0 && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS {return Vec::new();}
     let dpi=if owner.is_null() {96} else {GetDpiForWindow(owner).max(96)} as i32;
     let brush=CreateSolidBrush(BG);
-    let font=CreateFontW(-16*dpi/96,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr());
-    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),drag:None,search_open:false }));
+    let font=CreateFontW(-(14*dpi+48)/96,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr());
+    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,card_brush:CreateSolidBrush(CARD),field_brush:CreateSolidBrush(FIELD_BG),font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),reflow:Vec::new(),drag:None,search_open:false }));
     let pointer=&*state as *const RefCell<Dialog>;
     state.get_mut().pointer=pointer;
     let title=match kind {Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{..}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
-    let (width,height)=match kind {Kind::Url{..}=>(514,250),Kind::About=>(514,420),Kind::Playlist=>(610,640),Kind::History=>(514,640),Kind::Shortcuts=>(660,640),Kind::Options=>(470,690),Kind::Preferences=>(550,700)};
+    let (width,height)=match kind {Kind::Url{..}=>(514,250),Kind::About=>(514,420),Kind::Playlist=>(610,640),Kind::History=>(514,640),Kind::Shortcuts=>(660,640),Kind::Options=>(430,600),Kind::Preferences=>(514,600)};
     let mut area:RECT=zeroed();
     let monitor=MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST);
     let mut monitor_info:MONITORINFO=zeroed();monitor_info.cbSize=size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(monitor,&mut monitor_info)!=0 {area=monitor_info.rcWork;} else {SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut area as *mut RECT).cast(),0);}
-    let w=(width*dpi/96).min((area.right-area.left).max(320));
-    let h=(height*dpi/96).min((area.bottom-area.top).max(200));
     let mut parent_rect=area;
-    if !owner.is_null() {GetWindowRect(owner,&mut parent_rect);}
+    if !owner.is_null() {
+        let mut client:RECT=zeroed();
+        if GetClientRect(owner,&mut client)!=0 && client.right>0 && client.bottom>0 {
+            MapWindowPoints(owner,null_mut(),(&mut client as *mut RECT).cast(),2);
+            let mut visible:RECT=zeroed();
+            if IntersectRect(&mut visible,&client,&area)!=0 {parent_rect=visible;}
+        }
+    }
+    let margin=12*dpi/96;
+    let w=(width*dpi/96).min((parent_rect.right-parent_rect.left-2*margin).max(1));
+    let h=(height*dpi/96).min((parent_rect.bottom-parent_rect.top-2*margin).max(1));
     let x=(parent_rect.left+(parent_rect.right-parent_rect.left-w)/2).clamp(area.left,(area.right-w).max(area.left));
     let y=(parent_rect.top+(parent_rect.bottom-parent_rect.top-h)/2).clamp(area.top,(area.bottom-h).max(area.top));
-    let hwnd=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT|if crate::i18n::is_rtl(){WS_EX_LAYOUTRTL|WS_EX_RTLREADING}else{0},class.as_ptr(),wide(&tr(title)).as_ptr(),WS_OVERLAPPED|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN|WS_VSCROLL,x,y,w,h,owner,null_mut(),instance,pointer.cast());
+    let hwnd=CreateWindowExW(WS_EX_CONTROLPARENT|if crate::i18n::is_rtl(){WS_EX_LAYOUTRTL|WS_EX_RTLREADING}else{0},class.as_ptr(),wide(&tr(title)).as_ptr(),WS_POPUP|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN|WS_VSCROLL,x,y,w,h,owner,null_mut(),instance,pointer.cast());
     if hwnd.is_null() {return Vec::new();}
     state.get_mut().hwnd=hwnd;
+    SetPropW(hwnd,wide("Cine.Dialog.InitialWidth").as_ptr(),w as usize as HANDLE);
+    SetPropW(hwnd,wide("Cine.Dialog.InitialHeight").as_ptr(),h as usize as HANDLE);
     // DWM's immersive dark attribute is available independently of visual styles.
     dark_title(hwnd);
+    SetWindowTheme(hwnd,wide("DarkMode_Explorer").as_ptr(),null());
+    SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
     if let Err(error)=state.get_mut().build() { MessageBoxW(owner,wide(&error).as_ptr(),wide(&tr("Cine")).as_ptr(),MB_OK|MB_ICONERROR); DestroyWindow(hwnd); return Vec::new(); }
     SetPropW(hwnd,wide("Cine.Dialog.Queue").as_ptr(),Rc::as_ptr(&state.get_mut().events) as HANDLE);
     SetPropW(hwnd,wide("Cine.Dialog.Brush").as_ptr(),brush);
+    SetPropW(hwnd,wide("Cine.Dialog.CardBrush").as_ptr(),state.get_mut().card_brush);
+    SetPropW(hwnd,wide("Cine.Dialog.FieldBrush").as_ptr(),state.get_mut().field_brush);
     state.get_mut().ready=true;
     state.get_mut().events.borrow_mut().clear();
     state.get_mut().layout();
@@ -188,20 +205,51 @@ unsafe extern "system" { fn DwmSetWindowAttribute(hwnd:HWND,attribute:u32,value:
 unsafe extern "system" { fn SetWindowTheme(hwnd:HWND,sub_app:*const u16,sub_id:*const u16)->i32; }
 unsafe fn dark_title(hwnd:HWND) {let enabled=1i32;DwmSetWindowAttribute(hwnd,20,(&enabled as *const i32).cast(),4);}
 unsafe extern "system" fn window_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    // Frame calculation can reenter during creation/layout while Dialog is borrowed.
+    // Retain native side/bottom borders and scrollbar space, but give the caption
+    // area to our header. WS_THICKFRAME/WS_SYSMENU retain resizing and Alt+F4.
+    if msg==WM_NCCALCSIZE {
+        // No mutable reference into NCCALCSIZE_PARAMS survives default handling.
+        let top=if wp!=0 {(*(lp as *const NCCALCSIZE_PARAMS)).rgrc[0].top} else {(*(lp as *const RECT)).top};
+        let result=DefWindowProcW(hwnd,msg,wp,lp);
+        let rect=if wp!=0 {&mut (*(lp as *mut NCCALCSIZE_PARAMS)).rgrc[0]} else {&mut *(lp as *mut RECT)};
+        rect.top=top;return result;
+    }
+    if msg==WAKE {return 0;}
+    if msg==WM_MEASUREITEM {
+        let measure=&mut *(lp as *mut MEASUREITEMSTRUCT);
+        if measure.CtlType==ODT_COMBOBOX {measure.itemHeight=(28*GetDpiForWindow(hwnd).max(96)+48)/96;return 1;}
+    }
     if msg==WM_NCCREATE {let create=&*(lp as *const CREATESTRUCTW);SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize);}
     let pointer=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const RefCell<Dialog>;
     if !pointer.is_null() {
         if msg==WM_DRAWITEM {if let Ok(mut d)=(*pointer).try_borrow_mut(){return d.draw_item(&*(lp as *const DRAWITEMSTRUCT));}}
         if msg==WM_PAINT {if let Ok(mut d)=(*pointer).try_borrow_mut(){d.paint_surface();return 0;}}
-        if msg==WM_GETMINMAXINFO {let limits=&mut *(lp as *mut MINMAXINFO);let dpi=GetDpiForWindow(hwnd).max(96) as i32;limits.ptMinTrackSize=POINT{x:352*dpi/96,y:260*dpi/96};return 0;}
-        if msg==WM_NCHITTEST {let hit=DefWindowProcW(hwnd,msg,wp,lp);if hit==HTCLIENT as isize {let mut p=POINT{x:(lp as u16) as i16 as i32,y:((lp>>16) as u16) as i16 as i32};ScreenToClient(hwnd,&mut p);let dpi=GetDpiForWindow(hwnd).max(96) as i32;if p.y<50*dpi/96 {return HTCAPTION as isize;}}return hit;}
-        if matches!(msg,WM_CTLCOLORSTATIC|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX|WM_CTLCOLORBTN|WM_ERASEBKGND) {
-            let brush=GetPropW(hwnd,wide("Cine.Dialog.Brush").as_ptr()) as HBRUSH;
-            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {return 1;}SetTextColor(dc,FG);SetBkMode(dc,TRANSPARENT as i32);return brush as isize;}
+        if msg==WM_GETMINMAXINFO {let limits=&mut *(lp as *mut MINMAXINFO);let dpi=GetDpiForWindow(hwnd).max(96) as i32;limits.ptMinTrackSize=POINT{x:(352*dpi/96).min((GetPropW(hwnd,wide("Cine.Dialog.InitialWidth").as_ptr()) as i32).max(1)),y:(200*dpi/96).min((GetPropW(hwnd,wide("Cine.Dialog.InitialHeight").as_ptr()) as i32).max(1))};return 0;}
+        if msg==WM_NCHITTEST {
+            let hit=DefWindowProcW(hwnd,msg,wp,lp);let mut r:RECT=zeroed();GetWindowRect(hwnd,&mut r);
+            let x=(lp as u16) as i16 as i32;let y=((lp>>16) as u16) as i16 as i32;let dpi=GetDpiForWindow(hwnd).max(96) as i32;let edge=(6*dpi/96).max(1);
+            let l=x<r.left+edge;let right=x>=r.right-edge;let t=y<r.top+edge;let b=y>=r.bottom-edge;
+            let resize=match(l,right,t,b){(true,_,true,_)=>HTTOPLEFT,(_,true,true,_)=>HTTOPRIGHT,(true,_,_,true)=>HTBOTTOMLEFT,(_,true,_,true)=>HTBOTTOMRIGHT,(true,_,_,_)=>HTLEFT,(_,true,_,_)=>HTRIGHT,(_,_,true,_)=>HTTOP,(_,_,_,true)=>HTBOTTOM,_=>HTNOWHERE};
+            if resize!=HTNOWHERE {return resize as isize;}
+            if hit==HTCLIENT as isize {let mut p=POINT{x,y};ScreenToClient(hwnd,&mut p);if p.y<52*dpi/96 {return HTCAPTION as isize;}}return hit;
         }
+        if matches!(msg,WM_CTLCOLORSTATIC|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX|WM_CTLCOLORBTN|WM_ERASEBKGND) {
+            let child=lp as HWND;
+            let card=msg==WM_CTLCOLORSTATIC && GetPropW(child,wide("Cine.Dialog.Card").as_ptr()) as usize==1;
+            let field=msg==WM_CTLCOLOREDIT || msg==WM_CTLCOLORLISTBOX || GetPropW(child,wide("Cine.Dialog.Field").as_ptr()) as usize==1;
+            let color=if field{FIELD_BG}else if card{CARD}else{BG};
+            let property=if field{"Cine.Dialog.FieldBrush"}else if card{"Cine.Dialog.CardBrush"}else{"Cine.Dialog.Brush"};
+            let brush=GetPropW(hwnd,wide(property).as_ptr()) as HBRUSH;
+            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {return 1;}SetTextColor(dc,if IsWindowEnabled(child)!=0{FG}else{0x009c9c9f});SetBkColor(dc,color);SetBkMode(dc,if field{OPAQUE}else{TRANSPARENT} as i32);return brush as isize;}
+        }
+        // Sent WM_SETTEXT notifications must update the button before returning
+        // to automation/accessibility callers, without borrowing Dialog.
+        if msg==WM_COMMAND && wp&0xffff==URL && ((wp>>16)&0xffff)==EN_CHANGE as usize {visual::sync_url_accept(hwnd);}
+        if msg==WM_COMMAND && ((wp>>16)&0xffff)==CBN_SELCHANGE as usize && lp!=0 {InvalidateRect(lp as HWND,null(),0);}
         let event=match msg {WM_COMMAND=>Some(Event::Command(wp&0xffff,((wp>>16)&0xffff) as u16)),WM_SIZE=>Some(Event::Resize),WM_VSCROLL=>Some(Event::Scroll((wp&0xffff) as u16)),WM_MOUSEWHEEL=>Some(Event::Wheel(((wp>>16)&0xffff) as i16)),WM_TIMER=>Some(Event::Tick),WM_CLOSE=>Some(Event::Close),WM_DROPFILES=>Some(Event::Drop(wp as HDROP)),_=>None};
-        if let Some(event)=event {let queue=GetPropW(hwnd,wide("Cine.Dialog.Queue").as_ptr()) as *const RefCell<VecDeque<Event>>;if let Some(queue)=queue.as_ref() {queue.borrow_mut().push_back(event);}return 0;}
-        if msg==WM_NCDESTROY {RemovePropW(hwnd,wide("Cine.Dialog.Queue").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.Brush").as_ptr());SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);}
+        if let Some(event)=event {let queue=GetPropW(hwnd,wide("Cine.Dialog.Queue").as_ptr()) as *const RefCell<VecDeque<Event>>;if let Some(queue)=queue.as_ref() {queue.borrow_mut().push_back(event);PostMessageW(hwnd,WAKE,0,0);}return 0;}
+        if msg==WM_NCDESTROY {RemovePropW(hwnd,wide("Cine.Dialog.Queue").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.Brush").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.CardBrush").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.FieldBrush").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.InitialWidth").as_ptr());RemovePropW(hwnd,wide("Cine.Dialog.InitialHeight").as_ptr());SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);}
     }
     DefWindowProcW(hwnd,msg,wp,lp)
 }
@@ -212,7 +260,15 @@ impl Dialog {
         let hwnd=CreateWindowExW(child_ex,wide(class).as_ptr(),wide(&tr(text)).as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,self.hwnd,id as HMENU,GetModuleHandleW(null()),null());
         if hwnd.is_null() {return Err(format!("Could not create {}: {}",text,GetLastError()));}
         SendMessageW(hwnd,WM_SETFONT,self.font as usize,0);
+        if matches!(self.kind,Kind::Preferences) && class=="STATIC" && id>=FIELD_LABEL {SetPropW(hwnd,wide("Cine.Dialog.Card").as_ptr(),1usize as HANDLE);}
+        if matches!(class,"EDIT"|"COMBOBOX") {SetPropW(hwnd,wide("Cine.Dialog.Field").as_ptr(),1usize as HANDLE);}
         if class!="STATIC" {SetWindowTheme(hwnd,wide("DarkMode_Explorer").as_ptr(),null());}
+        if class=="COMBOBOX" {
+            SetWindowSubclass(hwnd,Some(visual::combo_proc),2,0);
+            let mut info:COMBOBOXINFO=zeroed();info.cbSize=size_of::<COMBOBOXINFO>() as u32;
+            if GetComboBoxInfo(hwnd,&mut info)!=0 {SetWindowTheme(info.hwndList,wide("DarkMode_Explorer").as_ptr(),null());}
+        }
+        if class=="EDIT" && id==URL {SetWindowSubclass(hwnd,Some(visual::url_proc),3,0);}
         self.controls.push(Control {hwnd,id,x,y,w,h,stretch,bottom:false});Ok(hwnd)
     }
     unsafe fn label(&mut self,text:&str,x:i32,y:i32,w:i32,h:i32)->Result<(),String> {self.control("STATIC",text,0,0,x,y,w,h,false)?;Ok(())}
@@ -283,7 +339,9 @@ self.sync_resets();self.empty_state();
             FieldType::Bool=> {let h=self.control("BUTTON",label,id,WS_TABSTOP|BS_OWNERDRAW as u32,18,y,540,42,false)?;SendMessageW(h,BM_SETCHECK,if value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);}
             FieldType::Choice(choices)=> {
                 self.control("STATIC",label,FIELD_LABEL+n,0,18,y+5,280,28,false)?;
-                let h=self.control("COMBOBOX","",id,WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32,304,y,250,300,false)?;
+                let h=self.control("COMBOBOX","",id,WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32|CBS_OWNERDRAWFIXED as u32|CBS_HASSTRINGS as u32,304,y,250,300,false)?;
+                SendMessageW(h,CB_SETITEMHEIGHT,usize::MAX,30*self.dpi as isize/96);
+                SendMessageW(h,CB_SETITEMHEIGHT,0,28*self.dpi as isize/96);
                 for s in choices {SendMessageW(h,CB_ADDSTRING,0,wide(&tr(s)).as_ptr() as isize);}
                 let selected=if key=="loop-state" {match value.as_str().unwrap_or("off") {"playlist"=>1,"file"=>2,_=>0}}else if key=="video-aspect-override" {RATIO_VALUES.iter().position(|r|(*r-numeric(&value,-1.0)).abs()<0.001).unwrap_or(0)}else if key=="video-crop" {value.as_str().and_then(|s|s.split_once('x')).and_then(|(w,h)|Some(w.parse::<f64>().ok()?/h.split('+').next()?.parse::<f64>().ok()?)).and_then(|r|RATIO_VALUES.iter().position(|v|(*v-r).abs()<0.01)).unwrap_or(0)}else{value.as_u64().unwrap_or(0) as usize};
                 SendMessageW(h,CB_SETCURSEL,selected.min(choices.len().saturating_sub(1)),0);
@@ -414,7 +472,7 @@ self.sync_resets();self.empty_state();
             HEADER_ADD=>self.events.borrow_mut().push_back(Event::AddMenu),
             HEADER_SEARCH=>{self.search_open=!self.search_open;if !self.search_open{self.set_text(SEARCH,"");self.refresh_playlist();}self.layout();if self.search_open{SetFocus(self.item(SEARCH));}},
             SEARCH if notification==EN_CHANGE as u16=>self.refresh_playlist(),
-            URL if notification==EN_CHANGE as u16=>{EnableWindow(self.item(ACCEPT),(!self.text(URL).trim().is_empty()) as i32);}
+            URL if notification==EN_CHANGE as u16=>visual::sync_url_accept(self.hwnd),
             ACCEPT if matches!(self.kind,Kind::Url{..})=> {let text=self.text(URL).trim().to_owned();if !text.is_empty() {if let Kind::Url{append}=self.kind {self.actions.push(Action::Open(vec![text],append));self.closed=true;}}}
             LIST if notification==LBN_SELCHANGE as u16=>self.selection_changed(),
             LIST if notification==LBN_DBLCLK as u16=>self.play(),PLAY=>self.play(),
@@ -465,8 +523,6 @@ self.sync_resets();self.empty_state();
             "loop-state"=>{self.set("loop-playlist",if text=="playlist" {"inf"}else{"no"});self.set("loop-file",if text=="file" {"inf"}else{"no"});},_=>{}
         }
     }
-    unsafe fn choose(&mut self,n:usize) {let f=self.fields[n].clone();match f.kind {FieldType::Color=> {let text=self.text(FIRST_FIELD+n);let (rgb,alpha)=parse_color(&text).unwrap_or((FG,255));let mut custom=[0u32;16];let mut chooser:CHOOSECOLORW=zeroed();chooser.lStructSize=size_of::<CHOOSECOLORW>() as u32;chooser.hwndOwner=self.hwnd;chooser.rgbResult=rgb;chooser.lpCustColors=custom.as_mut_ptr();chooser.Flags=CC_FULLOPEN|CC_RGBINIT;if ChooseColorW(&mut chooser)!=0 {let rgb=chooser.rgbResult;self.write_field(n,json!(format!("#{:02x}{:02x}{:02x}{:02x}",alpha,rgb&255,(rgb>>8)&255,(rgb>>16)&255)));}}
-        FieldType::Font=>{let mut font:LOGFONTW=zeroed();let value=self.text(FIRST_FIELD+n);let family=value.strip_suffix(" Semibold").or_else(||value.strip_suffix(" Bold")).or_else(||value.strip_suffix(" Italic")).unwrap_or(&value);for (dst,src) in font.lfFaceName.iter_mut().take(31).zip(family.encode_utf16()) {*dst=src;}font.lfWeight=if value.ends_with("Semibold") {600}else if value.ends_with("Bold") {700}else{400};font.lfItalic=value.ends_with("Italic") as u8;font.lfHeight=-16;let mut chooser:CHOOSEFONTW=zeroed();chooser.lStructSize=size_of::<CHOOSEFONTW>() as u32;chooser.hwndOwner=self.hwnd;chooser.lpLogFont=&mut font;chooser.Flags=CF_SCREENFONTS|CF_INITTOLOGFONTSTRUCT|CF_NOSIZESEL;if ChooseFontW(&mut chooser)!=0 {let end=font.lfFaceName.iter().position(|c|*c==0).unwrap_or(32);let mut text=String::from_utf16_lossy(&font.lfFaceName[..end]);if font.lfWeight>=700 {text.push_str(" Bold");}else if font.lfWeight>=600 {text.push_str(" Semibold");}if font.lfItalic!=0 {text.push_str(" Italic");}self.write_field(n,json!(text));}},_=>{}}}
     unsafe fn flip(&mut self,index:Option<usize>) {
         let paths=[self.snapshot.config_dir.join("shaders/cine-flip-h.glsl"),self.snapshot.config_dir.join("shaders/cine-flip-v.glsl")];
         if let Some(n)=index {let source=if n==0 {include_str!("../../../../src/shaders/flip-h.glsl")}else{include_str!("../../../../src/shaders/flip-v.glsl")};if let Err(e)=std::fs::create_dir_all(paths[n].parent().unwrap()).and_then(|_|std::fs::write(&paths[n],source)) {self.status(&format!("{}: {e}",tr("Could not prepare flip shader")));return;}}

@@ -151,6 +151,15 @@ jobs:
             Remove-Item -LiteralPath $relocated -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      # Small verification artifact for rapid local UI checks against an already
+      # verified runtime bundle. The ZIP and installer below remain standalone.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cine-Native-Experiment-Windows-x64-executable
+          path: build-native-win/Cine-Native-Experiment/Cine-Native.exe
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Build separate native installer
         shell: pwsh
         run: |

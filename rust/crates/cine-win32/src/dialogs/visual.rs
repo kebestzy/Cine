@@ -3,6 +3,53 @@
 //! subclasses are queued: no modal menu/picker runs while Dialog is borrowed.
 use super::*;
 
+/// WM_SETTEXT on a single-line EDIT need not emit EN_CHANGE. Read the real
+/// HWND text after default processing as well as on normal user notifications.
+/// This path holds no Dialog borrow and is safe for synchronous automation.
+pub(super) unsafe fn sync_url_accept(owner:HWND) {
+    let edit=GetDlgItem(owner,URL as i32);let accept=GetDlgItem(owner,ACCEPT as i32);
+    if edit.is_null() || accept.is_null() {return;}
+    let length=GetWindowTextLengthW(edit).clamp(0,65535) as usize;let mut text=vec![0u16;length+1];
+    let length=GetWindowTextW(edit,text.as_mut_ptr(),text.len() as i32).max(0) as usize;
+    let enabled=!String::from_utf16_lossy(&text[..length]).trim().is_empty();
+    if (IsWindowEnabled(accept)!=0)!=enabled {EnableWindow(accept,enabled as i32);InvalidateRect(accept,null(),0);}
+}
+pub(super) unsafe extern "system" fn url_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,_data:usize)->LRESULT {
+    if msg==WM_NCDESTROY {RemoveWindowSubclass(hwnd,Some(url_proc),3);return DefSubclassProc(hwnd,msg,wp,lp);}
+    let result=DefSubclassProc(hwnd,msg,wp,lp);
+    if msg==WM_SETTEXT {let owner=GetParent(hwnd);sync_url_accept(owner);PostMessageW(owner,WAKE,0,0);}
+    result
+}
+
+/// Keep the system COMBOBOX for keyboard navigation, type-ahead and UIA. Only
+/// its pixels are replaced; the popup remains the native owner-drawn list.
+pub(super) unsafe extern "system" fn combo_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,_data:usize)->LRESULT {
+    if msg==WM_NCDESTROY {RemoveWindowSubclass(hwnd,Some(combo_proc),2);return DefSubclassProc(hwnd,msg,wp,lp);}
+    if matches!(msg,WM_PAINT|WM_PRINTCLIENT) {
+        let mut ps:PAINTSTRUCT=zeroed();let dc=if msg==WM_PAINT{BeginPaint(hwnd,&mut ps)}else{wp as HDC};
+        let saved=SaveDC(dc);let mut rect:RECT=zeroed();GetClientRect(hwnd,&mut rect);
+        let brush=GetPropW(GetParent(hwnd),wide("Cine.Dialog.FieldBrush").as_ptr()) as HBRUSH;
+        FillRect(dc,&rect,brush);let dpi=GetDpiForWindow(hwnd).max(96) as i32;let px=|n:i32|(n*dpi+48)/96;
+        let enabled=IsWindowEnabled(hwnd)!=0;let foreground=if enabled{FG}else{0x009c9c9f};
+        let border=CreateSolidBrush(if GetFocus()==hwnd{FG}else{0x005b5959});FrameRect(dc,&rect,border);DeleteObject(border);
+        let selected=SendMessageW(hwnd,CB_GETCURSEL,0,0);
+        if selected>=0 {
+            let length=SendMessageW(hwnd,CB_GETLBTEXTLEN,selected as usize,0).max(0) as usize;let mut text=vec![0u16;length+1];
+            SendMessageW(hwnd,CB_GETLBTEXT,selected as usize,text.as_mut_ptr() as isize);
+            SelectObject(dc,SendMessageW(hwnd,WM_GETFONT,0,0) as HFONT);SetTextColor(dc,foreground);SetBkColor(dc,FIELD_BG);SetBkMode(dc,TRANSPARENT as i32);
+            let mut bounds=RECT{left:px(8),top:0,right:rect.right-px(28),bottom:rect.bottom};DrawTextW(dc,text.as_ptr(),length as i32,&mut bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        }
+        let pen=CreatePen(PS_SOLID,px(1).max(1),foreground);let old=SelectObject(dc,pen);let x=rect.right-px(15);let y=(rect.top+rect.bottom)/2;
+        MoveToEx(dc,x-px(4),y-px(2),null_mut());LineTo(dc,x,y+px(2));LineTo(dc,x+px(4),y-px(2));SelectObject(dc,old);DeleteObject(pen);
+        if GetFocus()==hwnd && SendMessageW(hwnd,CB_GETDROPPEDSTATE,0,0)==0 && SendMessageW(hwnd,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS as isize==0 {let mut focus=rect;InflateRect(&mut focus,-px(3),-px(3));DrawFocusRect(dc,&focus);}
+        RestoreDC(dc,saved);if msg==WM_PAINT{EndPaint(hwnd,&ps);}return 0;
+    }
+    if msg==WM_ERASEBKGND {return 1;}
+    let result=DefSubclassProc(hwnd,msg,wp,lp);
+    if matches!(msg,WM_SETFOCUS|WM_KILLFOCUS|WM_ENABLE|WM_UPDATEUISTATE|CB_SETCURSEL|CB_SHOWDROPDOWN) {InvalidateRect(hwnd,null(),0);}
+    result
+}
+
 pub(super) unsafe extern "system" fn list_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,_data:usize)->LRESULT {
     if msg==WM_NCDESTROY {RemoveWindowSubclass(hwnd,Some(list_proc),1);return DefSubclassProc(hwnd,msg,wp,lp);}
     // Capture notifications can arrive synchronously while Dialog is borrowed.
@@ -10,9 +57,9 @@ pub(super) unsafe extern "system" fn list_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LP
     if let Some(queue)=queue.as_ref() {
         let x=(lp as u16) as i16 as i32;let y=((lp>>16) as u16) as i16 as i32;
         match msg {
-            WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|WM_CAPTURECHANGED|WM_CANCELMODE=>{queue.borrow_mut().push_back(Event::Pointer(msg,x,y));if msg!=WM_MOUSEMOVE{return 0;}}
-            WM_CONTEXTMENU=>{queue.borrow_mut().push_back(Event::Context(x,y));return 0;}
-            WM_KEYDOWN if wp==VK_DELETE as usize=>{queue.borrow_mut().push_back(Event::Command(REMOVE,0));return 0;}
+            WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|WM_CAPTURECHANGED|WM_CANCELMODE=>{queue.borrow_mut().push_back(Event::Pointer(msg,x,y));PostMessageW(GetParent(hwnd),WAKE,0,0);if msg!=WM_MOUSEMOVE{return 0;}}
+            WM_CONTEXTMENU=>{queue.borrow_mut().push_back(Event::Context(x,y));PostMessageW(GetParent(hwnd),WAKE,0,0);return 0;}
+            WM_KEYDOWN if wp==VK_DELETE as usize=>{queue.borrow_mut().push_back(Event::Command(REMOVE,0));PostMessageW(GetParent(hwnd),WAKE,0,0);return 0;}
             _=>{}
         }
     }
@@ -65,7 +112,7 @@ pub(super) unsafe fn dispatch_event(state:&RefCell<Dialog>,event:Event) {
             let n=id-PICK_FIELD;let (owner,kind,text)={let d=state.borrow();(d.hwnd,d.fields[n].kind.clone(),d.text(FIRST_FIELD+n))};
             let value=match kind {
                 FieldType::Color=>{let(rgb,alpha)=parse_color(&text).unwrap_or((FG,255));let mut custom=[0u32;16];let mut chooser:CHOOSECOLORW=zeroed();chooser.lStructSize=size_of::<CHOOSECOLORW>() as u32;chooser.hwndOwner=owner;chooser.rgbResult=rgb;chooser.lpCustColors=custom.as_mut_ptr();chooser.Flags=CC_FULLOPEN|CC_RGBINIT;if ChooseColorW(&mut chooser)!=0{let c=chooser.rgbResult;Some(json!(format!("#{:02x}{:02x}{:02x}{:02x}",alpha,c&255,(c>>8)&255,(c>>16)&255)))}else{None}},
-                FieldType::Font=>{let mut font:LOGFONTW=zeroed();let family=text.strip_suffix(" Semibold").or_else(||text.strip_suffix(" Bold")).or_else(||text.strip_suffix(" Italic")).unwrap_or(&text);for(dst,src)in font.lfFaceName.iter_mut().take(31).zip(family.encode_utf16()){*dst=src;}font.lfWeight=if text.ends_with("Semibold"){600}else if text.ends_with("Bold"){700}else{400};font.lfItalic=text.ends_with("Italic") as u8;font.lfHeight=-16;let mut chooser:CHOOSEFONTW=zeroed();chooser.lStructSize=size_of::<CHOOSEFONTW>() as u32;chooser.hwndOwner=owner;chooser.lpLogFont=&mut font;chooser.Flags=CF_SCREENFONTS|CF_INITTOLOGFONTSTRUCT|CF_NOSIZESEL;if ChooseFontW(&mut chooser)!=0{let end=font.lfFaceName.iter().position(|c|*c==0).unwrap_or(32);let mut name=String::from_utf16_lossy(&font.lfFaceName[..end]);if font.lfWeight>=700{name.push_str(" Bold");}else if font.lfWeight>=600{name.push_str(" Semibold");}if font.lfItalic!=0{name.push_str(" Italic");}Some(json!(name))}else{None}},
+                FieldType::Font=>{let mut font:LOGFONTW=zeroed();let family=text.strip_suffix(" Semibold").or_else(||text.strip_suffix(" Bold")).or_else(||text.strip_suffix(" Italic")).unwrap_or(&text);for(dst,src)in font.lfFaceName.iter_mut().take(31).zip(family.encode_utf16()){*dst=src;}font.lfWeight=if text.ends_with("Semibold"){600}else if text.ends_with("Bold"){700}else{400};font.lfItalic=text.ends_with("Italic") as u8;font.lfHeight=-14;let mut chooser:CHOOSEFONTW=zeroed();chooser.lStructSize=size_of::<CHOOSEFONTW>() as u32;chooser.hwndOwner=owner;chooser.lpLogFont=&mut font;chooser.Flags=CF_SCREENFONTS|CF_INITTOLOGFONTSTRUCT|CF_NOSIZESEL;if ChooseFontW(&mut chooser)!=0{let end=font.lfFaceName.iter().position(|c|*c==0).unwrap_or(32);let mut name=String::from_utf16_lossy(&font.lfFaceName[..end]);if font.lfWeight>=700{name.push_str(" Bold");}else if font.lfWeight>=600{name.push_str(" Semibold");}if font.lfItalic!=0{name.push_str(" Italic");}Some(json!(name))}else{None}},
                 _=>None,
             };if let Some(value)=value{state.borrow_mut().write_field(n,value);}
         }
@@ -74,6 +121,7 @@ pub(super) unsafe fn dispatch_event(state:&RefCell<Dialog>,event:Event) {
 }
 
 impl Dialog {
+    fn reflow_y(&self,y:i32)->i32 {y+self.reflow.iter().filter(|(at,_)|y>=*at).map(|(_,extra)|extra).sum::<i32>()}
     pub(super) unsafe fn sync_preferences(&mut self){
         for(key,prop)in [("subtitle-color","sub-color"),("subtitle-font","sub-font"),("subtitle-bg-color","sub-back-color"),("audio-languages","alang"),("subtitle-languages","slang")]{let value=self.value(prop);let text=value.as_str().map(str::to_owned).or_else(||value.as_array().map(|a|a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")));if let Some(text)=text{let _=self.snapshot.settings.set_string(key,&text);}}
         if let Some(scale)=self.value("sub-scale").as_f64(){let _=self.snapshot.settings.set_double("subtitle-scale",scale.clamp(0.1,3.0));}
@@ -102,24 +150,44 @@ impl Dialog {
                 if c.id==SEARCH{ShowWindow(c.hwnd,if self.search_open{SW_SHOW}else{SW_HIDE});}
             }self.empty_state();return;
         }
-        let viewport=(ch-58).max(1);self.scroll=self.scroll.clamp(0,(self.content_height-viewport).max(0));
-        let info=SCROLLINFO{cbSize:size_of::<SCROLLINFO>() as u32,fMask:SIF_RANGE|SIF_PAGE|SIF_POS,nMin:0,nMax:self.content_height-1,nPage:viewport as u32,nPos:self.scroll,nTrackPos:0};SetScrollInfo(self.hwnd,SB_VERT,&info,1);
-        let compact=matches!(self.kind,Kind::Options);let right=(cw-28).max(280);
+        // Measure wrapped help text against the actual card width and reserve
+        // extra row space. Small owners also stack preference value controls.
+        self.reflow.clear();let mut help_heights=HashMap::new();let narrow=cw<430;
+        if matches!(self.kind,Kind::Preferences) {
+            let dc=GetDC(self.hwnd);let old=SelectObject(dc,self.font);
+            for c in &self.controls {
+                if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len() {
+                    let text=wide(&self.text(c.id));let mut bounds=RECT{left:0,top:0,right:((cw-112).max(80)*self.dpi/96).max(1),bottom:0};
+                    DrawTextW(dc,text.as_ptr(),-1,&mut bounds,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+                    let height=((bounds.bottom*96+self.dpi-1)/self.dpi).max(c.h);help_heights.insert(c.id,height);
+                    if height>c.h {self.reflow.push((c.y+c.h+8,height-c.h));}
+                }
+                if narrow&&c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len()&&!matches!(self.fields[c.id-FIRST_FIELD].kind,FieldType::Bool|FieldType::Text) {self.reflow.push((c.y+44,18));}
+            }
+            SelectObject(dc,old);ReleaseDC(self.hwnd,dc);
+        }
+        // Positions include the fixed header already. The scroll range covers
+        // only the body so short dialogs do not gain a spurious scrollbar.
+        let viewport=(ch-58).max(1);let content=(self.reflow_y(self.content_height)-52+if matches!(self.kind,Kind::About|Kind::Shortcuts){48}else{0}).max(0);
+        self.scroll=self.scroll.clamp(0,(content-viewport).max(0));
+        let info=SCROLLINFO{cbSize:size_of::<SCROLLINFO>() as u32,fMask:SIF_RANGE|SIF_PAGE|SIF_POS,nMin:0,nMax:(content-1).max(0),nPage:viewport as u32,nPos:self.scroll,nTrackPos:0};SetScrollInfo(self.hwnd,SB_VERT,&info,1);
+        let compact=matches!(self.kind,Kind::Options);let right=cw-28;
+
         for c in &self.controls{
-            let mut x=c.x;let mut y=if c.bottom{ch-46}else{c.y-self.scroll};let mut w=if c.stretch{(cw-x-24).max(80)}else{c.w};let mut h=c.h;
+            let mut x=c.x;let mut y=if c.bottom{ch-46}else{self.reflow_y(c.y)-self.scroll};let mut w=if c.stretch{(cw-x-24).max(80)}else{c.w};let mut h=c.h;
             if c.id==CLOSE{x=cw-48;y=9;w=34;h=34;}
             if matches!(self.kind,Kind::About|Kind::Shortcuts)&&c.id!=CLOSE{y+=48;}
             if matches!(self.kind,Kind::Url{..})&&c.id==URL{w=cw-36;}
             if c.id==RESET_ALL{x=18;w=cw-36;}
             if c.id==CONFIG{x=24;w=cw-48;}
-            if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len(){x=32;w=(cw-110).max(160);}
-            if c.id>=FIELD_LABEL&&c.id<FIELD_LABEL+self.fields.len(){let n=c.id-FIELD_LABEL;let f=&self.fields[n];x=if compact{58}else{32};w=if matches!(f.kind,FieldType::Text){cw-70}else{(cw/2-46).max(100)};}
+            if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len(){x=34;w=(cw-112).max(80);h=help_heights.get(&c.id).copied().unwrap_or(c.h);}
+            if c.id>=FIELD_LABEL&&c.id<FIELD_LABEL+self.fields.len(){let n=c.id-FIELD_LABEL;let f=&self.fields[n];x=if compact{58}else{32};w=if matches!(f.kind,FieldType::Text)||(!compact&&narrow){cw-x-32}else if compact{(right-164-x).max(40)}else{(right-216-x).max(60)};h=if compact{34}else{28};}
             if c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len(){let f=&self.fields[c.id-FIRST_FIELD];match f.kind{
                 FieldType::Bool=>{x=24;w=cw-48;h=42;}
                 FieldType::Text=>{x=32;y+=30;w=cw-64;h=30;}
-                FieldType::Number{..}=>{x=right-150;w=54;h=30;}
-                FieldType::Choice(_)=>{x=right-156;w=156;}
-                FieldType::Color|FieldType::Font=>{x=right-208;w=128;h=30;}
+                FieldType::Number{..}=>{x=right-150;w=54;h=30;if !compact&&narrow{y+=28;}}
+                FieldType::Choice(_)=>{x=right-156;w=156;if !compact&&narrow{y+=28;}}
+                FieldType::Color|FieldType::Font=>{x=right-208;w=128;h=30;if !compact&&narrow{y+=28;}}
             }}
             if c.id>=RESET_FIELD&&c.id<RESET_FIELD+self.fields.len(){x=if compact{18}else{right-30};w=30;h=30;}
             if c.id>=MINUS_FIELD&&c.id<MINUS_FIELD+self.fields.len(){x=right-92;w=42;h=30;}
@@ -128,26 +196,39 @@ impl Dialog {
             if matches!(c.id,130|133){x=right-108;w=48;}
             if matches!(c.id,131|134){x=right-52;w=48;}
             if matches!(c.id,132|135){x=18;w=30;}
-            if compact&&c.id==0{x=58;w=(cw-220).max(110);}
+            if !compact&&narrow&&((c.id>=RESET_FIELD&&c.id<RESET_FIELD+self.fields.len())||(c.id>=MINUS_FIELD&&c.id<MINUS_FIELD+self.fields.len())||(c.id>=PLUS_FIELD&&c.id<PLUS_FIELD+self.fields.len())||(c.id>=PICK_FIELD&&c.id<PICK_FIELD+self.fields.len())){y+=28;}
+            if compact&&c.id==0{x=58;w=(right-116-x).max(40);}
             MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),1);
+            // Child windows otherwise paint over the fixed header when scrolled.
+            // A region clips pixels while retaining visible/tab-stop semantics.
+            let clip=CreateRectRgn(0,scale((52-y).clamp(0,h.max(0))),scale(w.max(1)),scale(h));
+            if SetWindowRgn(c.hwnd,if c.id==CLOSE{null_mut()}else{clip},1)==0 || c.id==CLOSE {DeleteObject(clip);}
         }self.sync_resets();
     }
     pub(super) unsafe fn paint_surface(&mut self){
         let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(self.hwnd,&mut ps);let mut r:RECT=zeroed();GetClientRect(self.hwnd,&mut r);
         FillRect(dc,&r,self.brush);let px=|n:i32|n*self.dpi/96;
         // Preferences groups follow the exact row grouping of preferences.blp.
-        for(top,bottom)in &self.groups{let card=RECT{left:px(24),right:r.right-px(24),top:px(top-self.scroll-4),bottom:px(bottom-self.scroll)};let brush=CreateSolidBrush(0x002b2b2d);let old=SelectObject(dc,brush);let pen=CreatePen(PS_SOLID,1,0x00131315);let oldpen=SelectObject(dc,pen);RoundRect(dc,card.left,card.top,card.right,card.bottom,px(16),px(16));SelectObject(dc,oldpen);SelectObject(dc,old);DeleteObject(pen);DeleteObject(brush);}
+        for(top,bottom)in &self.groups{let card=RECT{left:px(24),right:r.right-px(24),top:px(self.reflow_y(*top)-self.scroll-4),bottom:px(self.reflow_y(*bottom)-self.scroll)};let brush=CreateSolidBrush(CARD);let old=SelectObject(dc,brush);let pen=CreatePen(PS_SOLID,1,0x00131315);let oldpen=SelectObject(dc,pen);RoundRect(dc,card.left,card.top,card.right,card.bottom,px(16),px(16));SelectObject(dc,oldpen);SelectObject(dc,old);DeleteObject(pen);DeleteObject(brush);}
         let header=RECT{left:0,top:0,right:r.right,bottom:px(52)};FillRect(dc,&header,self.brush);
         let title=match self.kind{Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{..}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
         if let Some(p)=&mut self.painter{let bounds=RECT{left:px(if matches!(self.kind,Kind::Playlist){138}else{64}),right:r.right-px(58),top:px(8),bottom:px(43)};p.text(self.hwnd,dc,&bounds,&tr(title),16,true,true,0xffe5e5e5);}
         EndPaint(self.hwnd,&ps);
     }
     pub(super) unsafe fn draw_item(&mut self,draw:&DRAWITEMSTRUCT)->LRESULT{
+        if draw.CtlType==ODT_COMBOBOX {
+            let dc=draw.hDC;let saved=SaveDC(dc);let selected=draw.itemState&ODS_SELECTED!=0;
+            let brush=CreateSolidBrush(if selected{0x0046464c}else{FIELD_BG});FillRect(dc,&draw.rcItem,brush);DeleteObject(brush);
+            SetTextColor(dc,if draw.itemState&ODS_DISABLED!=0{0x009c9c9f}else{FG});SetBkColor(dc,FIELD_BG);SetBkMode(dc,TRANSPARENT as i32);SelectObject(dc,self.font);
+            if draw.itemID!=u32::MAX {let length=SendMessageW(draw.hwndItem,CB_GETLBTEXTLEN,draw.itemID as usize,0).max(0) as usize;let mut text=vec![0u16;length+1];SendMessageW(draw.hwndItem,CB_GETLBTEXT,draw.itemID as usize,text.as_mut_ptr() as isize);let mut bounds=draw.rcItem;bounds.left+=8*self.dpi/96;bounds.right-=8*self.dpi/96;DrawTextW(dc,text.as_ptr(),length as i32,&mut bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);}
+            if draw.itemState&ODS_FOCUS!=0&&draw.itemState&ODS_NOFOCUSRECT==0{let mut focus=draw.rcItem;InflateRect(&mut focus,-2,-2);DrawFocusRect(dc,&focus);}
+            RestoreDC(dc,saved);return 1;
+        }
         if draw.CtlID==LIST as u32 {self.draw_row(draw);return 1;}
         let id=draw.CtlID as usize;
         if id>=FIRST_FIELD&&id<FIRST_FIELD+self.fields.len()&&matches!(self.fields[id-FIRST_FIELD].kind,FieldType::Bool){
             let field=&self.fields[id-FIRST_FIELD];let on=field.value.as_bool().unwrap_or(false);let px=|n:i32|n*self.dpi/96;let r=draw.rcItem;
-            let card=CreateSolidBrush(0x002b2b2d);FillRect(draw.hDC,&r,card);DeleteObject(card);
+            let card=CreateSolidBrush(CARD);FillRect(draw.hDC,&r,card);DeleteObject(card);
             if let Some(p)=&mut self.painter{let title={let length=GetWindowTextLengthW(draw.hwndItem).max(0) as usize;let mut b=vec![0u16;length+1];GetWindowTextW(draw.hwndItem,b.as_mut_ptr(),b.len() as i32);String::from_utf16_lossy(&b[..length])};let text=RECT{left:r.left+px(10),top:r.top,right:r.right-px(62),bottom:r.bottom};p.text(draw.hwndItem,draw.hDC,&text,&title,14,false,false,0xffe5e5e5);}
             let rect=RECT{left:r.right-px(54),right:r.right-px(12),top:(r.top+r.bottom)/2-px(12),bottom:(r.top+r.bottom)/2+px(12)};
             let brush=CreateSolidBrush(if on{FG}else{0x00575759});let old=SelectObject(draw.hDC,brush);let pen=CreatePen(PS_SOLID,1,if on{FG}else{0x00575759});let oldp=SelectObject(draw.hDC,pen);RoundRect(draw.hDC,rect.left,rect.top,rect.right,rect.bottom,px(24),px(24));SelectObject(draw.hDC,oldp);SelectObject(draw.hDC,old);DeleteObject(pen);DeleteObject(brush);
