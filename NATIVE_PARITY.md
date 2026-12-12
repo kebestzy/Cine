@@ -87,6 +87,10 @@ The first built dark-menu run (`545bb43`) crashed during item drawing. A direct 
 
 Source comparison against Python GTK found subtitle selection retaining hidden subtitles, URL input forwarding bare hostnames as local filenames, and missing multi-edition MKV selection. The next correction restores subtitle visibility and the external-subtitle reselection workaround, normalizes accepted URL input using mpv's supported protocols while retaining Windows paths, and adds checked edition choices alongside chapters. Add URL also uses its own title/action text. URL normalization has a regression for Unicode, custom protocols, hostname ports, blank input and Windows/UNC paths. These changes need a built runtime test.
 
+## Movement follow-up
+
+The a0a163d 240-step synthetic harness found 1 move step and 237 resize steps late by more than 16.7 ms; resize took 5.162 seconds for the intended four-second schedule. This measures MoveWindow scheduling, not presented frame rate. Full layout was being repeated on every move, including hiding/showing every control. The next source correction moves the existing popup surfaces on WM_MOVE, avoids redundant control movement, and changes row visibility only when membership changes. Its effect requires a new built benchmark and playback/window regression.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.
