@@ -2,7 +2,7 @@ use async_channel::Receiver;
 use cine_mpv::{Event, Player};
 use std::{cell::RefCell, ffi::c_void, fs::OpenOptions, io::Write, mem::{size_of, zeroed}, path::PathBuf, ptr::{null, null_mut}, time::{Duration, Instant}};
 use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::GetModuleHandleW},
+    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::*, Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -211,6 +211,7 @@ impl App {
             }
         }
         if self.closing { if self.events.is_none() { unsafe { DestroyWindow(self.overlay); DestroyWindow(self.hwnd); PostQuitMessage(self.exit_code); } } return; }
+        if unsafe { IsIconic(self.hwnd) } != 0 { return; }
         if !self.dragging && self.duration > 0.0 { unsafe { SendMessageW(self.item(SEEK), TBM_SETPOS, 1, (self.position / self.duration * SEEK_RANGE as f64) as isize); } }
         let times = format!("{} / {}", cine_core::format_time(self.position), cine_core::format_time(self.duration));
         unsafe { SetWindowTextW(self.item(TIMES), wide(&times).as_ptr()); }
@@ -312,7 +313,7 @@ pub fn run() -> i32 {
         if hwnd.is_null() { log(&app.borrow().args.log, "ERROR create main window"); return 1; }
         app.borrow_mut().hwnd = hwnd;
         let initialized = app.borrow_mut().initialize();
-        if let Err(e) = initialized { log(&app.borrow().args.log, &format!("ERROR startup: {e}")); MessageBoxW(hwnd, wide(&e).as_ptr(), wide("Cine Native Experiment").as_ptr(), MB_ICONERROR); DestroyWindow(app.borrow().overlay); DestroyWindow(hwnd); return 1; }
+        if let Err(e) = initialized { log(&app.borrow().args.log, &format!("ERROR startup: {e}")); if !app.borrow().args.smoke { MessageBoxW(hwnd, wide(&e).as_ptr(), wide("Cine Native Experiment").as_ptr(), MB_ICONERROR); } DestroyWindow(app.borrow().overlay); DestroyWindow(hwnd); return 1; }
         ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd);
         let mut msg: MSG = zeroed();
         loop { let rc = GetMessageW(&mut msg, null_mut(), 0, 0); if rc == 0 { break; } if rc < 0 { app.borrow_mut().exit_code = 1; break; }
