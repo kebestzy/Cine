@@ -69,6 +69,14 @@ The system color chooser can report an original child extending beyond its initi
 
 The first built dark-menu run (`545bb43`) crashed during item drawing. A direct Windows API probe reproduced the access violation when `DrawTextW` receives the dangling sentinel pointer of an empty UTF-16 vector, even with a zero length. Menu drawing now skips empty label/shortcut vectors before calling GDI. This requires new built menu acceptance; the prior green build alone did not expose it.
 
+## Runtime coverage after session/menu integration
+
+- `native-545bb43-session-preview/result.json`: all 11 sandbox checks passed, including retained session ownership, thumbnail teardown/recreation, close with a live preview, immediate preference persistence, and watch-later written before teardown.
+- `native-545bb43-languages/result.json`: Indonesian, Arabic, `zz:id`, and `zz:ar` translation/direction checks passed with drained shutdown.
+- `native-eb7031f-color/result.json`: all six opacity acceptance/cancel/reopen/drain checks passed. The chooser still has Windows system RGB visuals.
+- `native-eb7031f-settings/result.json`: 12 checks passed for loudness normalization, alpha subtitle color, font/scale, complete background/outline state, preferred languages, preserved Graphics Offload value, remaining-time preference and shutdown.
+- `native-eb7031f-history-regression/result.json` reproduced a covered Load All button and reappearing suppressed duplicate. Source follow-up reserves a footer, hides the list behind its empty/loading state, and removes earlier same-day/path records through the serialized shared writer. Its insertion-order boundary preserves subsequent appends, other days, unrelated and malformed bytes; a core regression covers those guarantees. This follow-up awaits a built run.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.

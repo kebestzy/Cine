@@ -137,7 +137,7 @@ impl Dialog {
     }
     pub(super) unsafe fn empty_state(&self){
         if !matches!(self.kind,Kind::Playlist|Kind::History){return;}
-        let empty=self.rows.is_empty();ShowWindow(self.item(EMPTY),if empty{SW_SHOW}else{SW_HIDE});
+        let empty=self.rows.is_empty();ShowWindow(self.item(LIST),if empty{SW_HIDE}else{SW_SHOW});ShowWindow(self.item(EMPTY),if empty{SW_SHOW}else{SW_HIDE});
         let label=if self.history_rx.is_some(){tr("Loading…")}else if matches!(self.kind,Kind::History){tr("No Watch History")}else{tr("No Results Found")};SetWindowTextW(self.item(EMPTY),wide(&label).as_ptr());
         ShowWindow(self.item(LOAD_ALL),if matches!(self.kind,Kind::History)&&!self.all&&self.history.len()>100{SW_SHOW}else{SW_HIDE});
     }
@@ -145,8 +145,9 @@ impl Dialog {
         let scale=|n:i32|n*self.dpi/96;let list_kind=matches!(self.kind,Kind::Playlist|Kind::History);
         if list_kind{
             ShowScrollBar(self.hwnd,SB_VERT,0);let top=if self.search_open&&matches!(self.kind,Kind::Playlist){100}else{58};
+            let footer=if matches!(self.kind,Kind::History)&&!self.all&&self.history.len()>100{78}else{28};
             for c in &self.controls{let (x,y,w,h)=match c.id{
-                LIST=>(12,top,cw-24,(ch-top-28).max(60)),SEARCH=>(18,56,cw-36,32),CLOSE=>(cw-48,9,34,34),
+                LIST=>(12,top,cw-24,(ch-top-footer).max(1)),SEARCH=>(18,56,cw-36,32),CLOSE=>(cw-48,9,34,34),
                 EMPTY=>((cw-260)/2,top+(ch-top-130).max(0)/2,260,112),LOAD_ALL=>((cw-180)/2,ch-64,180,34),
                 STATUS=>(18,ch-25,cw-36,20),_=>(c.x,c.y,c.w,c.h)};
                 MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),1);

@@ -20,6 +20,7 @@ type Completion = Result<(), String>;
 enum Mutation {
     Append(Value),
     Remove { media_path: String, time: f64 },
+    RemoveVisible { media_path: String, time: f64, offset: i32 },
     Clear,
 }
 struct Operation {
@@ -36,6 +37,14 @@ pub fn append(path: PathBuf, entry: Value) -> Receiver<Completion> {
 /// Remove all valid records with this exact path and fractional timestamp.
 pub fn remove(path: PathBuf, media_path: String, time: f64) -> Receiver<Completion> {
     submit(path, Mutation::Remove { media_path, time })
+}
+
+/// Remove a displayed day/path row and the earlier records it suppresses.
+/// The selected record is the insertion-order boundary: later appends survive,
+/// even when their timestamps are smaller. Unrelated and malformed bytes stay.
+pub fn remove_visible(path: PathBuf, media_path: String, time: f64) -> Receiver<Completion> {
+    let offset = chrono::Local::now().offset().local_minus_utc();
+    submit(path, Mutation::RemoveVisible { media_path, time, offset })
 }
 
 /// Clear the file, including malformed records, after caller confirmation.
@@ -107,6 +116,23 @@ fn mutate(path: &Path, mutation: Mutation) -> io::Result<()> {
             if bytes == original { return Ok(()); }
             bytes
         }
+        Mutation::RemoveVisible { media_path, time, offset } => {
+            let day = crate::history::local_day(time, offset)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid history timestamp"))?;
+            let lines: Vec<_> = original.split_inclusive(|byte| *byte == b'\n').collect();
+            let entries: Vec<_> = lines.iter().map(|line| {
+                serde_json::from_slice::<Value>(line).ok().and_then(crate::HistoryEntry::from_raw)
+            }).collect();
+            let Some(boundary) = entries.iter().rposition(|entry| entry.as_ref()
+                .is_some_and(|entry| entry.path == media_path && entry.time == time)) else { return Ok(()); };
+            let mut bytes = Vec::with_capacity(original.len());
+            for (index, (line, entry)) in lines.iter().zip(entries).enumerate() {
+                let matches = index <= boundary && entry.is_some_and(|entry| entry.path == media_path
+                    && crate::history::local_day(entry.time, offset) == Some(day));
+                if !matches { bytes.extend_from_slice(line); }
+            }
+            bytes
+        }
         Mutation::Clear => Vec::new(),
     };
     replace(path, parent, &updated)
@@ -166,6 +192,18 @@ mod tests {
         let bytes = fs::read(profile.path()).unwrap();
         assert!(bytes.windows(b"\"12.25\"}\n{".len()).any(|part| part == b"\"12.25\"}\n{"));
         assert_eq!(serde_json::from_slice::<Value>(bytes.split(|b| *b == b'\n').rev().nth(1).unwrap()).unwrap()["extra"], "kept");
+    }
+
+    #[test]
+    fn visible_remove_clears_suppressed_rows_but_preserves_later_appends_and_bytes() {
+        let profile = Profile::new();
+        let original = b"malformed\r\n{\"path\":\"a\",\"time\":1200,\"extra\":true}\n{\"path\":\"a\",\"time\":-86400}\n{ \"path\": \"b\", \"time\": 1000 }\r\n{\"path\":\"a\",\"time\":1000}\n{\"path\":\"a\",\"time\":900,\"new\":true}";
+        fs::write(profile.path(), original).unwrap();
+        mutate(&profile.path(), Mutation::RemoveVisible { media_path: "a".into(), time: 1000.0, offset: 0 }).unwrap();
+        assert_eq!(fs::read(profile.path()).unwrap(), b"malformed\r\n{\"path\":\"a\",\"time\":-86400}\n{ \"path\": \"b\", \"time\": 1000 }\r\n{\"path\":\"a\",\"time\":900,\"new\":true}");
+        let before = fs::read(profile.path()).unwrap();
+        mutate(&profile.path(), Mutation::RemoveVisible { media_path: "a".into(), time: 1000.0, offset: 0 }).unwrap();
+        assert_eq!(fs::read(profile.path()).unwrap(), before);
     }
 
     #[test]

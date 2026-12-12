@@ -87,7 +87,7 @@ pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
         .collect()
 }
 
-fn local_day(time: f64, offset_seconds: i32) -> Option<NaiveDate> {
+pub(crate) fn local_day(time: f64, offset_seconds: i32) -> Option<NaiveDate> {
     timestamp(time)?
         .naive_utc()
         .checked_add_signed(Duration::seconds(i64::from(offset_seconds)))

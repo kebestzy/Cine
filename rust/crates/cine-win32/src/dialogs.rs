@@ -458,7 +458,7 @@ self.sync_resets();self.empty_state();
             Event::Wheel(delta)=> {self.scroll-=delta as i32*132/120;self.layout();}
             Event::Refresh=>if matches!(self.kind,Kind::Playlist) {self.refresh_playlist();},
             Event::Tick=> {
-                if self.history_rx.is_some() {let result=self.history_rx.as_ref().unwrap().try_recv();match result {Ok(result)=> {self.history_rx=None;match result {Ok(entries)=> {self.history=entries;self.populate_history();},Err(e)=>self.status(&format!("{}: {e}",tr("Could not read history")))}} ,Err(mpsc::TryRecvError::Disconnected)=>{self.history_rx=None;self.status(&tr("Could not read history"));},Err(mpsc::TryRecvError::Empty)=>{}}}
+                if self.history_rx.is_some() {let result=self.history_rx.as_ref().unwrap().try_recv();match result {Ok(result)=> {self.history_rx=None;match result {Ok(entries)=> {self.history=entries;self.populate_history();self.layout();},Err(e)=>self.status(&format!("{}: {e}",tr("Could not read history")))}} ,Err(mpsc::TryRecvError::Disconnected)=>{self.history_rx=None;self.status(&tr("Could not read history"));},Err(mpsc::TryRecvError::Empty)=>{}}}
             }
             Event::Drop(drop)=> {let count=DragQueryFileW(drop,u32::MAX,null_mut(),0);let mut paths=Vec::new();for n in 0..count {let len=DragQueryFileW(drop,n,null_mut(),0);let mut buffer=vec![0;len as usize+1];DragQueryFileW(drop,n,buffer.as_mut_ptr(),len+1);paths.push(String::from_utf16_lossy(&buffer[..len as usize]));}DragFinish(drop);if !paths.is_empty() {self.open_live(&paths,true);}}
             Event::Command(id,notification)=>self.on_command(id,notification),
