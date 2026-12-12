@@ -82,8 +82,7 @@ impl Profile {
             ("screenshot-template", "cine_%n"),
         ].into_iter().map(|(key, value)| (key.into(), value.into())).collect();
         let settings = &self.settings;
-        let mut font = settings.string("subtitle-font").to_string();
-        if cfg!(windows) && font.starts_with("Adwaita Sans") { font = "Segoe UI Semibold".into(); }
+        let font = native_subtitle_font(settings.string("subtitle-font").as_str());
         options.extend([
             ("config-dir".into(), self.directory.to_string_lossy().into_owned()),
             ("watch-history-path".into(), self.history_path().to_string_lossy().into_owned()),
@@ -159,7 +158,7 @@ impl Profile {
         let pair = |key: &str, value: String| vec![(key.to_owned(), value)];
         match key {
             "subtitle-color" => pair("sub-color", settings.string(key).to_string()),
-            "subtitle-font" => pair("sub-font", settings.string(key).to_string()),
+            "subtitle-font" => pair("sub-font", native_subtitle_font(settings.string(key).as_str())),
             "subtitle-scale" => pair("sub-scale", settings.double(key).to_string()),
             "subtitle-languages" => pair("slang", settings.string(key).to_string()),
             "audio-languages" => pair("alang", settings.string(key).to_string()),
@@ -221,6 +220,9 @@ impl Profile {
     }
 }
 
+fn native_subtitle_font(font: &str) -> String {
+    if cfg!(windows) && font.starts_with("Adwaita Sans") { "Segoe UI Semibold".into() } else { font.into() }
+}
 fn yes_no(value: bool) -> &'static str { if value { "yes" } else { "no" } }
 fn yes_auto(value: bool) -> &'static str { if value { "auto" } else { "no" } }
 fn border_style(background: bool) -> &'static str {

@@ -84,7 +84,7 @@ fn mutate(path: &Path, mutation: Mutation) -> io::Result<()> {
     };
     let updated = match mutation {
         Mutation::Append(entry) => {
-            if cine_core::HistoryEntry::from_raw(entry.clone()).is_none() {
+            if crate::HistoryEntry::from_raw(entry.clone()).is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid history entry"));
             }
             let mut bytes = original;
@@ -100,7 +100,7 @@ fn mutate(path: &Path, mutation: Mutation) -> io::Result<()> {
             let mut bytes = Vec::with_capacity(original.len());
             for line in original.split_inclusive(|byte| *byte == b'\n') {
                 let matches = serde_json::from_slice::<Value>(line).ok()
-                    .and_then(cine_core::HistoryEntry::from_raw)
+                    .and_then(crate::HistoryEntry::from_raw)
                     .is_some_and(|entry| entry.path == media_path && entry.time == time);
                 if !matches { bytes.extend_from_slice(line); }
             }
@@ -176,12 +176,12 @@ mod tests {
             std::thread::spawn(move || wait(append(path, serde_json::json!({"path":format!("media-{index}"), "time":index}))))
         }).collect();
         for thread in threads { thread.join().unwrap(); }
-        assert_eq!(cine_core::parse_history(&fs::read_to_string(profile.path()).unwrap()).len(), 24);
+        assert_eq!(crate::parse_history(&fs::read_to_string(profile.path()).unwrap()).len(), 24);
         let before = append(profile.path(), serde_json::json!({"path":"before", "time":1}));
         let cleared = clear(profile.path());
         let after = append(profile.path(), serde_json::json!({"path":"after", "time":2}));
         wait(before); wait(cleared); wait(after);
-        let entries = cine_core::parse_history(&fs::read_to_string(profile.path()).unwrap());
+        let entries = crate::parse_history(&fs::read_to_string(profile.path()).unwrap());
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "after");
         assert_eq!(fs::read_dir(&profile.0).unwrap().count(), 2); // history + persistent lock

@@ -13,6 +13,10 @@ on:
       - 'rust/crates/cine-mpv/**'
       - 'rust/crates/cine-core/**'
       - 'build-aux/windows/build-native.sh'
+      - 'build-aux/windows/native-assets.py'
+      - 'build-aux/windows/Cine-Native.iss'
+      - 'rust/crates/cine-app/src/input.conf'
+      - 'src/shaders/**'
       - '.github/workflows/build-native.yml'
       - 'LICENSE'
       - 'data/**'
@@ -37,7 +41,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Same qualified UCRT64 Rust/compiler/mpv stack as build-rust.sh.
-      # No Blueprint, GTK UI build tools, launcher or installer steps.
+      # librsvg is used at build time to rasterize the original Cine artwork.
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -54,6 +58,31 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-icoutils
+
+      - name: Download verified standalone URL helper
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'build-native-win/downloads'
+          New-Item -ItemType Directory -Force $out, 'build-native-win/metadata' | Out-Null
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'Cine-Native-CI' }
+          $release = Invoke-RestMethod -Headers $headers https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest
+          $release | ConvertTo-Json -Depth 20 | Set-Content build-native-win/metadata/yt-dlp-release.json
+          foreach ($name in @('yt-dlp.exe', 'SHA2-256SUMS')) {
+            $asset = @($release.assets | Where-Object name -CEQ $name)
+            if ($asset.Count -ne 1) { throw "Missing unique release asset: $name" }
+            Invoke-WebRequest $asset[0].browser_download_url -OutFile "$out/$name"
+          }
+          $lines = @(Get-Content "$out/SHA2-256SUMS" | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?yt-dlp\.exe$' })
+          if ($lines.Count -ne 1) { throw 'Missing or ambiguous official checksum' }
+          $expected = ($lines[0] -split '\s+')[0]
+          $actual = (Get-FileHash "$out/yt-dlp.exe" -Algorithm SHA256).Hash
+          if ($actual -ine $expected) { throw 'yt-dlp SHA256 mismatch' }
+          "$actual  yt-dlp.exe ($($release.tag_name))" | Set-Content build-native-win/metadata/yt-dlp-sha256.txt
+          Invoke-WebRequest "https://raw.githubusercontent.com/yt-dlp/yt-dlp/$($release.tag_name)/LICENSE" -OutFile "$out/yt-dlp-LICENSE"
 
       - uses: actions/cache@v4
         with:
@@ -122,6 +151,16 @@ jobs:
             Remove-Item -LiteralPath $relocated -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+      - name: Build separate native installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $iscc) { throw 'ISCC.exe not found on runner' }
+          & $iscc "/DMyAppVersion=$(Get-Content build-native-win/Cine-Native-Experiment/VERSION)" build-native-win/Cine-Native.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+
       - name: Archive portable experiment and checksum
         shell: pwsh
         run: |
@@ -129,8 +168,9 @@ jobs:
           # Include the named portable directory; the executable sits beside DLLs.
           $archive = 'build-native-win/Cine-Native-Experiment-Windows-x64.zip'
           Compress-Archive -Path build-native-win/Cine-Native-Experiment -DestinationPath $archive -CompressionLevel Optimal
-          $hash = Get-FileHash -LiteralPath $archive -Algorithm SHA256
-          "$($hash.Hash.ToLower())  $([IO.Path]::GetFileName($hash.Path))" | Set-Content build-native-win/SHA256SUMS -Encoding ascii
+          Get-FileHash -LiteralPath $archive, (Get-ChildItem build-native-win/installer/*.exe).FullName -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } |
+            Set-Content build-native-win/SHA256SUMS -Encoding ascii
 
       - name: Preserve lockfile and diagnostics even on failure
         if: always()
@@ -160,6 +200,7 @@ jobs:
           name: Cine-Native-Experiment-Windows-x64
           path: |
             build-native-win/Cine-Native-Experiment-Windows-x64.zip
+            build-native-win/installer/*.exe
             build-native-win/SHA256SUMS
           if-no-files-found: warn
           retention-days: 30

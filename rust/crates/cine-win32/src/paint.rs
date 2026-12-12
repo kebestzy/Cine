@@ -466,8 +466,8 @@ fn inset(rect: &mut RECT, amount: i32) {
 }
 fn colorref(argb: u32) -> u32 { ((argb >> 16) & 0xff) | (argb & 0xff00) | ((argb & 0xff) << 16) }
 fn blend(background: u32, foreground: u32, alpha: u32) -> u32 {
-    let component = |shift| (((background >> shift) & 255) * (255 - alpha) +
-        ((foreground >> shift) & 255) * alpha + 127) / 255;
+    let component = |shift: u32| -> u32 { (((background >> shift) & 255u32) * (255u32 - alpha) +
+        ((foreground >> shift) & 255u32) * alpha + 127u32) / 255u32 };
     0xff00_0000 | (component(16) << 16) | (component(8) << 8) | component(0)
 }
 unsafe fn fill(dc: HDC, rect: &RECT, color: u32) { unsafe {

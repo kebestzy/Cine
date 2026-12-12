@@ -21,13 +21,41 @@ trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 rm -rf "$DIST"
 mkdir -p "$DIST/licenses" "$DIST/share/glib-2.0/schemas" "$DIST/share/locale"
 cp "$ROOT/data/io.github.diegopvlk.Cine.gschema.xml" "$DIST/share/glib-2.0/schemas/"
-glib-compile-schemas "$DIST/share/glib-2.0/schemas"
+glib-compile-schemas --strict "$DIST/share/glib-2.0/schemas"
 python "$ROOT/build-aux/windows/native-assets.py" "$ROOT" "$DIST"
 for catalog in "$ROOT"/po/*.po; do
     language=${catalog##*/}; language=${language%.po}
     mkdir -p "$DIST/share/locale/$language/LC_MESSAGES"
-    msgfmt -o "$DIST/share/locale/$language/LC_MESSAGES/cine.mo" "$catalog"
+    msgfmt --check -o "$DIST/share/locale/$language/LC_MESSAGES/cine.mo" "$catalog"
 done
+VERSION=$(awk -F "'" '/^[[:space:]]*version:/ {print $2; exit}' "$ROOT/meson.build")
+[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+([.][0-9]+)?$ ]] || { echo "Invalid version: $VERSION" >&2; exit 1; }
+printf '%s\n' "$VERSION" > "$DIST/VERSION"
+mkdir -p "$OUT/icon"
+for size in 16 24 32 48 64 128 256; do
+    rsvg-convert -w "$size" -h "$size" "$ROOT/data/icons/hicolor/scalable/apps/io.github.diegopvlk.Cine.svg" -o "$OUT/icon/$size.png"
+done
+icotool -c -o "$OUT/cine.ico" "$OUT"/icon/{16,24,32,48,64,128,256}.png
+cp "$ROOT/build-aux/windows/Cine-Native.iss" "$OUT/Cine-Native.iss"
+cp "$OUT/cine.ico" "$DIST/cine.ico"
+# libass/fontconfig must find the user's installed fonts after relocation.
+mkdir -p "$DIST/etc"
+cp -rL "$PREFIX/etc/fonts" "$DIST/etc/"
+cat > "$DIST/etc/fonts/fonts.conf" <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <dir>WINDOWSFONTDIR</dir>
+  <dir>WINDOWSUSERFONTDIR</dir>
+  <cachedir>LOCAL_APPDATA_FONTCONFIG_CACHE</cachedir>
+  <include ignore_missing="yes" prefix="relative">conf.d</include>
+  <config><rescan><int>30</int></rescan></config>
+</fontconfig>
+XML
+# Only the verified standalone helper is distributed; no system Python runtime.
+cp "$OUT/downloads/yt-dlp.exe" "$DIST/"
+cp "$OUT/downloads/yt-dlp-LICENSE" "$DIST/licenses/"
+"$DIST/yt-dlp.exe" --version > "$META/yt-dlp-version.txt"
 
 for tool in cargo rustc gcc objdump pkg-config; do
     path=$(command -v "$tool")
@@ -102,6 +130,8 @@ cp Cargo.lock "$OUT/Cargo.lock"
 git -C "$ROOT" diff --binary -- rust/Cargo.lock > "$META/cargo-lock.patch"
 cargo tree --locked -p cine-win32 --target "$TARGET" > "$META/cargo-tree.txt"
 cargo tree --locked -p cine-win32 --target "$TARGET" --duplicates > "$META/cargo-duplicates.txt"
+export GSETTINGS_SCHEMA_DIR
+GSETTINGS_SCHEMA_DIR=$(cygpath -aw "$DIST/share/glib-2.0/schemas")
 cargo test --locked -p cine-core -p cine-mpv -p cine-win32 2>&1 | tee "$META/cargo-test.log"
 cargo build --locked --release -p cine-win32 --bin cine-win32 --message-format=json-render-diagnostics \
     > >(tee "$META/cargo-build.jsonl") 2> >(tee "$META/cargo-build.log" >&2)
@@ -111,7 +141,7 @@ cp "$CARGO_TARGET_DIR/$TARGET/release/cine-win32.exe" "$DIST/Cine-Native.exe"
 # Adapted from build-rust.sh: case-insensitive, recursive PE closure, restricted
 # to UCRT64 bin and explicit OS contracts. Never resolve from arbitrary PATH.
 declare -A DLL_SOURCE=() SCANNED=() OWNER=()
-QUEUE=("$DIST/Cine-Native.exe")
+QUEUE=("$DIST/Cine-Native.exe" "$DIST/yt-dlp.exe")
 while IFS= read -r -d '' file; do
     name=${file##*/}; key=${name,,}
     [[ -n ${DLL_SOURCE[$key]:-} ]] || DLL_SOURCE[$key]=$file
@@ -212,6 +242,7 @@ while IFS= read -r -d '' file; do
     pkg=$(pacman -Qoq "$PREFIX/bin/${file##*/}")
     OWNER[$pkg]=1
 done < <(find "$DIST" -maxdepth 1 -type f -iname '*.dll' -print0)
+OWNER[mingw-w64-ucrt-x86_64-adwaita-icon-theme]=1
 printf 'package\tversion\n' > "$DIST/licenses/native-packages.tsv"
 for pkg in "${!OWNER[@]}"; do
     pacman -Q "$pkg" | awk '{print $1 "\t" $2}' >> "$DIST/licenses/native-packages.tsv"

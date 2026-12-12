@@ -22,6 +22,8 @@ use windows_sys::Win32::{
 };
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+// WinUser.h STATIC style, not exposed by this windows-sys feature set.
+const SS_BLACKRECT: u32 = 4;
 const EVENT_BUDGET: usize = 512;
 
 struct Request {

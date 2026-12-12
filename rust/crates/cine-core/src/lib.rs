@@ -5,10 +5,6 @@
 //! decide explicitly when to persist a serialized result. File mutations live
 //! exclusively in [`history_store`].
 
-// Keep the shared history service identical to the GTK source while allowing
-// its existing `cine_core::` paths to resolve inside this crate too.
-extern crate self as cine_core;
-
 pub mod history;
 pub mod history_store;
 pub mod playlist;

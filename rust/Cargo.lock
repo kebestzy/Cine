@@ -157,6 +157,7 @@ dependencies = [
  "async-channel",
  "cine-core",
  "cine-mpv",
+ "gettext-rs",
  "gio",
  "glib",
  "serde_json",
