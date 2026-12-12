@@ -43,6 +43,8 @@ const HEADER_ADD: usize = 90;
 const HEADER_SEARCH: usize = 91;
 const EMPTY: usize = 92;
 const HEADER_SURFACE: usize = 93;
+// winuser.h static control style, absent from windows-sys 0.61 exports.
+const SS_OWNERDRAW: u32 = 0x0000000d;
 const FIELD_LABEL: usize = 6000;
 const FIELD_HELP: usize = 7000;
 const SEARCH: usize = 101;
