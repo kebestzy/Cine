@@ -232,7 +232,9 @@ impl Painter {
         if saved == 0 { return; }
         IntersectClipRect(dc, draw.rcItem.left, draw.rcItem.top, draw.rcItem.right, draw.rcItem.bottom);
         let surface = self.surface(hwnd);
-        fill(dc, &draw.rcItem, surface.color());
+        let backing = GetPropW(hwnd, wide("CineBackground").as_ptr()) as usize as u32;
+        let background = if backing >> 24 == 255 { backing } else { surface.color() };
+        fill(dc, &draw.rcItem, background);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let px = |n: i32| scale(n, dpi);
         let text = window_text(hwnd);
@@ -254,16 +256,16 @@ impl Painter {
             ((face.bottom - face.top).max(1) / 2) as f32
         } else { px(7) as f32 };
         let color = if primary {
-            if disabled { blend(surface.color(), FG, 110) }
+            if disabled { blend(background, FG, 110) }
             else if pressed { 0xffcc_cccc } else if hovered { WHITE } else { FG }
-        } else if !disabled && pressed { blend(surface.color(), WHITE, 77) }
-        else if !disabled && (hovered || active) { blend(surface.color(), WHITE, 51) }
-        else if pill { blend(surface.color(), WHITE, 38) } else { 0 };
+        } else if !disabled && pressed { blend(background, WHITE, 77) }
+        else if !disabled && (hovered || active) { blend(background, WHITE, 51) }
+        else if pill { blend(background, WHITE, 38) } else { 0 };
         if let Some(graphics) = Graphics::new(dc) {
             let border = if active && !primary { Some((0x40ff_ffff, px(1).max(1) as f32)) } else { None };
             graphics.rounded(&face, radius, color, border);
         }
-        let foreground = if primary { 0xff00_0000 } else if disabled { blend(surface.color(), FG, 125) }
+        let foreground = if primary { 0xff00_0000 } else if disabled { blend(background, FG, 125) }
             else if surface == Surface::Dialog || surface == Surface::Start { FG } else { WHITE };
         let has_image = if let Some(name) = icon {
             let size = px(16).min(face.right - face.left - px(8)).min(face.bottom - face.top - px(8)).max(1);
@@ -276,7 +278,7 @@ impl Painter {
                 // White source PNGs use a dark mask for white primary buttons.
                 self.masked_icon(dc, &image_rect, name, color, 0xff00_0000)
             } else if disabled {
-                self.masked_icon(dc, &image_rect, name, surface.color(), foreground)
+                self.masked_icon(dc, &image_rect, name, background, foreground)
             } else { self.image(dc, &image_rect, name) }
         } else { false };
         if !has_image {
@@ -437,6 +439,7 @@ impl Painter {
     /// `hwnd`/`hdc` must be live UI handles for the current paint callback.
     pub unsafe fn text(&mut self, hwnd: HWND, hdc: HDC, rect: &RECT, value: &str,
         size: i32, bold: bool, centered: bool, color: u32) { unsafe {
+        if value.is_empty() { return; }
         let saved = SaveDC(hdc);
         if saved == 0 { return; }
         let font = self.font(GetDpiForWindow(hwnd).max(96), size, bold);

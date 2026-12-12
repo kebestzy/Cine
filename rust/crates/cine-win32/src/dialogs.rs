@@ -15,6 +15,10 @@ use visual::dispatch_event;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kind { Playlist, History, Preferences, Options, Url { append: bool }, Shortcuts, About }
+impl Kind {
+    fn title(self)->&'static str {match self {Self::Playlist=>"Playlist",Self::History=>"Watch History",Self::Preferences=>"Preferences",Self::Options=>"Options",Self::Url{append:true}=>"Add URL",Self::Url{append:false}=>"Open URL",Self::Shortcuts=>"Keyboard Shortcuts",Self::About=>"About Cine"}}
+    fn background(self)->u32 {if matches!(self,Self::Options){FIELD_BG}else{BG}}
+}
 #[derive(Clone)]
 pub struct Snapshot {
     pub properties: HashMap<String, Value>,
@@ -31,7 +35,7 @@ pub enum Action {
 const CLASS: &str = "Cine.Native.Dialogs.v1";
 const BG: u32 = 0x00060505; // COLORREF: #050506
 const FG: u32 = 0x00e5e5e5;
-const CARD: u32 = 0x002b2b2d;
+const CARD: u32 = 0x002b2929; // rgba(60,60,62,.66) over #050506
 const FIELD_BG: u32 = 0x001b1919;
 const WAKE: u32 = WM_APP + 41;
 const LIST: usize = 100;
@@ -134,12 +138,12 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     let wc=WNDCLASSW { lpfnWndProc:Some(window_proc), hInstance:instance, lpszClassName:class.as_ptr(), hCursor:LoadCursorW(null_mut(),IDC_ARROW), ..zeroed() };
     if RegisterClassW(&wc)==0 && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS {return Vec::new();}
     let dpi=if owner.is_null() {96} else {GetDpiForWindow(owner).max(96)} as i32;
-    let brush=CreateSolidBrush(BG);
+    let brush=CreateSolidBrush(kind.background());
     let font=CreateFontW(-(14*dpi+48)/96,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr());
     let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,card_brush:CreateSolidBrush(CARD),field_brush:CreateSolidBrush(FIELD_BG),font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),reflow:Vec::new(),drag:None,search_open:false }));
     let pointer=&*state as *const RefCell<Dialog>;
     state.get_mut().pointer=pointer;
-    let title=match kind {Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{append:true}=>"Add URL",Kind::Url{append:false}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
+    let title=kind.title();
     let (width,height)=match kind {Kind::Url{..}=>(514,250),Kind::About=>(514,420),Kind::Playlist=>(610,640),Kind::History=>(514,640),Kind::Shortcuts=>(660,640),Kind::Options=>(430,600),Kind::Preferences=>(514,600)};
     let mut area:RECT=zeroed();
     let monitor=MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST);
@@ -252,10 +256,10 @@ unsafe extern "system" fn window_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
             let child=lp as HWND;
             let card=msg==WM_CTLCOLORSTATIC && GetPropW(child,wide("Cine.Dialog.Card").as_ptr()) as usize==1;
             let field=msg==WM_CTLCOLOREDIT || msg==WM_CTLCOLORLISTBOX || GetPropW(child,wide("Cine.Dialog.Field").as_ptr()) as usize==1;
-            let color=if field{FIELD_BG}else if card{CARD}else{BG};
+            let color=if field{FIELD_BG}else if card{CARD}else{(*pointer).try_borrow().map(|d|d.kind.background()).unwrap_or(BG)};
             let property=if field{"Cine.Dialog.FieldBrush"}else if card{"Cine.Dialog.CardBrush"}else{"Cine.Dialog.Brush"};
             let brush=GetPropW(hwnd,wide(property).as_ptr()) as HBRUSH;
-            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {return 1;}SetTextColor(dc,if IsWindowEnabled(child)!=0{FG}else{0x009c9c9f});SetBkColor(dc,color);SetBkMode(dc,if field{OPAQUE}else{TRANSPARENT} as i32);return brush as isize;}
+            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {return 1;}let secondary=GetDlgCtrlID(child)>=FIELD_HELP as i32;SetTextColor(dc,if IsWindowEnabled(child)==0{0x009c9c9f}else if secondary{0x00b5b5b8}else{FG});SetBkColor(dc,color);SetBkMode(dc,if field{OPAQUE}else{TRANSPARENT} as i32);return brush as isize;}
         }
         // Sent WM_SETTEXT notifications must update the button before returning
         // to automation/accessibility callers, without borrowing Dialog.
@@ -286,7 +290,13 @@ impl Dialog {
         self.controls.push(Control {hwnd,id,x,y,w,h,stretch,bottom:false});Ok(hwnd)
     }
     unsafe fn label(&mut self,text:&str,x:i32,y:i32,w:i32,h:i32)->Result<(),String> {self.control("STATIC",text,0,0,x,y,w,h,false)?;Ok(())}
-    unsafe fn button(&mut self,text:&str,id:usize,x:i32,y:i32,w:i32)->Result<(),String> {let h=self.control("BUTTON",text,id,WS_TABSTOP|BS_OWNERDRAW as u32,x,y,w,34,false)?;SetPropW(h,wide("CineSurface").as_ptr(),4usize as HANDLE);Ok(())}
+    unsafe fn button(&mut self,text:&str,id:usize,x:i32,y:i32,w:i32)->Result<(),String> {
+        let h=self.control("BUTTON",text,id,WS_TABSTOP|BS_OWNERDRAW as u32,x,y,w,34,false)?;
+        SetPropW(h,wide("CineSurface").as_ptr(),4usize as HANDLE);
+        let color=if matches!(self.kind,Kind::Preferences)&&id>=RESET_FIELD&&id<FIELD_LABEL{CARD}else{self.kind.background()};
+        let argb=0xff000000|((color&255)<<16)|(color&0xff00)|((color>>16)&255);
+        SetPropW(h,wide("CineBackground").as_ptr(),argb as usize as HANDLE);Ok(())
+    }
     unsafe fn text(&self,id:usize)->String {let h=self.item(id);let n=GetWindowTextLengthW(h).clamp(0,65535) as usize;let mut v=vec![0u16;n+1];let len=GetWindowTextW(h,v.as_mut_ptr(),v.len() as i32).max(0) as usize;String::from_utf16_lossy(&v[..len])}
     unsafe fn set_text(&self,id:usize,s:&str) {SetWindowTextW(self.item(id),wide(s).as_ptr());}
     unsafe fn status(&self,s:&str) {self.set_text(STATUS,s);}
@@ -350,7 +360,7 @@ self.sync_resets();self.empty_state();
         let value=if setting {let v=self.snapshot.settings.value(key);if let Some(b)=v.get::<bool>() {json!(b)}else if let Some(n)=v.get::<i32>() {json!(n)}else if let Some(n)=v.get::<u32>() {json!(n)}else if let Some(n)=v.get::<f64>() {json!(n)}else {json!(v.str().unwrap_or(""))}}else{let v=self.value(key);if v.is_null() {default.clone()}else{v}};
         let n=self.fields.len();let id=FIRST_FIELD+n;
         match &kind {
-            FieldType::Bool=> {let h=self.control("BUTTON",label,id,WS_TABSTOP|BS_OWNERDRAW as u32,18,y,540,42,false)?;SendMessageW(h,BM_SETCHECK,if value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);}
+            FieldType::Bool=> {let h=self.control("BUTTON",label,id,WS_TABSTOP|WS_CLIPSIBLINGS|BS_OWNERDRAW as u32,18,y,540,42,false)?;SendMessageW(h,BM_SETCHECK,if value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);}
             FieldType::Choice(choices)=> {
                 self.control("STATIC",label,FIELD_LABEL+n,0,18,y+5,280,28,false)?;
                 let h=self.control("COMBOBOX","",id,WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32|CBS_OWNERDRAWFIXED as u32|CBS_HASSTRINGS as u32,304,y,250,300,false)?;
@@ -385,7 +395,7 @@ self.sync_resets();self.empty_state();
             ("hwdec","Hardware Acceleration",true,"Use GPU for video decoding when available"),
             ("save-session","Restore Saved Session",false,"Pick up where you left off after saving from the menu"),
             ("save-video-position","Save Video Position on Close",false,"Also save options like brightness, subtitle delay, etc."),
-        ] {let n=self.fields.len();self.add_field(key,label,FieldType::Bool,true,json!(default),y)?;if !help.is_empty(){self.control("STATIC",help,FIELD_HELP+n,0,32,y+32,420,36,true)?;}y+=if help.is_empty(){52}else{76};}
+        ] {let n=self.fields.len();self.add_field(key,label,FieldType::Bool,true,json!(default),y)?;let row_height=if help.is_empty(){52}else{76};if let Some(c)=self.controls.iter_mut().find(|c|c.id==FIRST_FIELD+n){c.h=row_height;}if !help.is_empty(){self.control("STATIC",help,FIELD_HELP+n,0,32,y+32,420,36,true)?;}y+=row_height;}
         self.groups.push((top,y));y+=24;let top=y;
         for (key,label,kind,default) in [
             ("subtitle-color","Subtitle Color",FieldType::Color,json!("#ebebeb")),
@@ -393,7 +403,7 @@ self.sync_resets();self.empty_state();
             ("subtitle-scale","Subtitle Scale",FieldType::Number{min:0.1,max:3.0,step:0.05},json!(1.0)),
             ("subtitle-bg","Subtitle Background",FieldType::Bool,json!(false)),
             ("subtitle-bg-color","Subtitle Background",FieldType::Color,json!("#97000000")),
-        ]{self.add_field(key,label,kind,true,default,y)?;y+=54;}
+        ]{self.add_field(key,label,kind,true,default,y)?;if key=="subtitle-bg"{if let Some(c)=self.controls.iter_mut().find(|c|c.id==FIRST_FIELD+self.fields.len()-1){c.h=54;}}if key=="subtitle-bg-color"{SetWindowTextW(self.item(PICK_FIELD+self.fields.len()-1),wide(&tr("Subtitle Background")).as_ptr());}if key!="subtitle-bg"{y+=54;}}
         self.groups.push((top,y));y+=24;let top=y;
         for (key,label,choices,default) in [
             ("left-click","Primary Click",vec!["Play/Pause".into(),"Focus/Play/Pause".into(),"Bypass".into()],2),

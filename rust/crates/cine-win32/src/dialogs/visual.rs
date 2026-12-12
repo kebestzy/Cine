@@ -166,7 +166,7 @@ impl Dialog {
                     let height=((bounds.bottom*96+self.dpi-1)/self.dpi).max(c.h);help_heights.insert(c.id,height);
                     if height>c.h {self.reflow.push((c.y+c.h+8,height-c.h));}
                 }
-                if narrow&&c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len()&&!matches!(self.fields[c.id-FIRST_FIELD].kind,FieldType::Bool|FieldType::Text) {self.reflow.push((c.y+44,18));}
+                if narrow&&c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len()&&!matches!(self.fields[c.id-FIRST_FIELD].kind,FieldType::Bool|FieldType::Text)&&self.fields[c.id-FIRST_FIELD].key!="subtitle-bg-color" {self.reflow.push((c.y+44,18));}
             }
             SelectObject(dc,old);ReleaseDC(self.hwnd,dc);
         }
@@ -187,7 +187,7 @@ impl Dialog {
             if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len(){x=34;w=(cw-112).max(80);h=help_heights.get(&c.id).copied().unwrap_or(c.h);}
             if c.id>=FIELD_LABEL&&c.id<FIELD_LABEL+self.fields.len(){let n=c.id-FIELD_LABEL;let f=&self.fields[n];x=if compact{58}else{32};w=if matches!(f.kind,FieldType::Text)||(!compact&&narrow){cw-x-32}else if compact{(right-164-x).max(40)}else{(right-216-x).max(60)};h=if compact{34}else{28};}
             if c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len(){let f=&self.fields[c.id-FIRST_FIELD];match f.kind{
-                FieldType::Bool=>{x=24;w=cw-48;h=42;}
+                FieldType::Bool=>{x=24;w=cw-48;h=c.h-1;if let Some(help)=help_heights.get(&(FIELD_HELP+c.id-FIRST_FIELD)){h+=(*help-36).max(0);}}
                 FieldType::Text=>{x=32;y+=30;w=cw-64;h=30;}
                 FieldType::Number{..}=>{x=right-150;w=54;h=30;if !compact&&narrow{y+=28;}}
                 FieldType::Choice(_)=>{x=right-156;w=156;if !compact&&narrow{y+=28;}}
@@ -201,6 +201,9 @@ impl Dialog {
             if matches!(c.id,131|134){x=right-52;w=48;}
             if matches!(c.id,132|135){x=18;w=30;}
             if !compact&&narrow&&((c.id>=RESET_FIELD&&c.id<RESET_FIELD+self.fields.len())||(c.id>=MINUS_FIELD&&c.id<MINUS_FIELD+self.fields.len())||(c.id>=PLUS_FIELD&&c.id<PLUS_FIELD+self.fields.len())||(c.id>=PICK_FIELD&&c.id<PICK_FIELD+self.fields.len())){y+=28;}
+            let background_color=self.fields.iter().position(|f|f.key=="subtitle-bg-color");
+            if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==FIELD_LABEL+n||c.id==FIRST_FIELD+n){ShowWindow(c.hwnd,SW_HIDE);continue;}
+            if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==PICK_FIELD+n){x=right-88;y=self.reflow_y(c.y)-self.scroll+6;w=34;h=34;}
             if compact&&c.id==0{x=58;w=(right-116-x).max(40);}
             MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),1);
             // Child windows otherwise paint over the fixed header when scrolled.
@@ -214,8 +217,14 @@ impl Dialog {
         FillRect(dc,&r,self.brush);let px=|n:i32|n*self.dpi/96;
         // Preferences groups follow the exact row grouping of preferences.blp.
         for(top,bottom)in &self.groups{let card=RECT{left:px(24),right:r.right-px(24),top:px(self.reflow_y(*top)-self.scroll-4),bottom:px(self.reflow_y(*bottom)-self.scroll)};let brush=CreateSolidBrush(CARD);let old=SelectObject(dc,brush);let pen=CreatePen(PS_SOLID,1,0x00131315);let oldpen=SelectObject(dc,pen);RoundRect(dc,card.left,card.top,card.right,card.bottom,px(16),px(16));SelectObject(dc,oldpen);SelectObject(dc,old);DeleteObject(pen);DeleteObject(brush);}
+        if matches!(self.kind,Kind::Preferences) {
+            let pen=CreatePen(PS_SOLID,1,0x00404042);let old=SelectObject(dc,pen);
+            let mut rows:Vec<i32>=self.controls.iter().filter(|c|c.id>=FIRST_FIELD&&c.id<FIRST_FIELD+self.fields.len()).map(|c|c.y).collect();rows.sort_unstable();rows.dedup();
+            for y in rows {if self.groups.iter().any(|(top,bottom)|y>*top&&y<*bottom){let y=px(self.reflow_y(y)-self.scroll)-1;MoveToEx(dc,px(32),y,null_mut());LineTo(dc,r.right-px(32),y);}}
+            SelectObject(dc,old);DeleteObject(pen);
+        }
         let header=RECT{left:0,top:0,right:r.right,bottom:px(52)};FillRect(dc,&header,self.brush);
-        let title=match self.kind{Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{..}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
+        let title=self.kind.title();
         if let Some(p)=&mut self.painter{let bounds=RECT{left:px(if matches!(self.kind,Kind::Playlist){138}else{64}),right:r.right-px(58),top:px(8),bottom:px(43)};p.text(self.hwnd,dc,&bounds,&tr(title),16,true,true,0xffe5e5e5);}
         EndPaint(self.hwnd,&ps);
     }
@@ -233,11 +242,18 @@ impl Dialog {
         if id>=FIRST_FIELD&&id<FIRST_FIELD+self.fields.len()&&matches!(self.fields[id-FIRST_FIELD].kind,FieldType::Bool){
             let field=&self.fields[id-FIRST_FIELD];let on=field.value.as_bool().unwrap_or(false);let px=|n:i32|n*self.dpi/96;let r=draw.rcItem;
             let card=CreateSolidBrush(CARD);FillRect(draw.hDC,&r,card);DeleteObject(card);
-            if let Some(p)=&mut self.painter{let title={let length=GetWindowTextLengthW(draw.hwndItem).max(0) as usize;let mut b=vec![0u16;length+1];GetWindowTextW(draw.hwndItem,b.as_mut_ptr(),b.len() as i32);String::from_utf16_lossy(&b[..length])};let text=RECT{left:r.left+px(10),top:r.top,right:r.right-px(62),bottom:r.bottom};p.text(draw.hwndItem,draw.hDC,&text,&title,14,false,false,0xffe5e5e5);}
+            if let Some(p)=&mut self.painter{let title={let length=GetWindowTextLengthW(draw.hwndItem).max(0) as usize;let mut b=vec![0u16;length+1];GetWindowTextW(draw.hwndItem,b.as_mut_ptr(),b.len() as i32);String::from_utf16_lossy(&b[..length])};let help=self.controls.iter().any(|c|c.id==FIELD_HELP+id-FIRST_FIELD);let text=RECT{left:r.left+px(10),top:r.top,right:r.right-px(if field.key=="subtitle-bg"{104}else{62}),bottom:if help{r.top+px(36)}else{r.bottom}};p.text(draw.hwndItem,draw.hDC,&text,&title,14,false,false,0xffe5e5e5);}
             let rect=RECT{left:r.right-px(54),right:r.right-px(12),top:(r.top+r.bottom)/2-px(12),bottom:(r.top+r.bottom)/2+px(12)};
             let brush=CreateSolidBrush(if on{FG}else{0x00575759});let old=SelectObject(draw.hDC,brush);let pen=CreatePen(PS_SOLID,1,if on{FG}else{0x00575759});let oldp=SelectObject(draw.hDC,pen);RoundRect(draw.hDC,rect.left,rect.top,rect.right,rect.bottom,px(24),px(24));SelectObject(draw.hDC,oldp);SelectObject(draw.hDC,old);DeleteObject(pen);DeleteObject(brush);
             let knob=CreateSolidBrush(if on{0x00151517}else{FG});let old=SelectObject(draw.hDC,knob);let x=if on{rect.right-px(21)}else{rect.left+px(3)};Ellipse(draw.hDC,x,rect.top+px(3),x+px(18),rect.bottom-px(3));SelectObject(draw.hDC,old);DeleteObject(knob);
             if draw.itemState&ODS_FOCUS!=0{let mut focus=r;InflateRect(&mut focus,-px(3),-px(3));DrawFocusRect(draw.hDC,&focus);}return 1;
+        }
+        if id>=PICK_FIELD&&id<PICK_FIELD+self.fields.len()&&self.fields[id-PICK_FIELD].key=="subtitle-bg-color" {
+            let(rgb,_)=parse_color(self.fields[id-PICK_FIELD].value.as_str().unwrap_or("#97000000")).unwrap_or((FG,255));
+            let dc=draw.hDC;FillRect(dc,&draw.rcItem,self.card_brush);let px=|n:i32|n*self.dpi/96;let r=draw.rcItem;
+            let fill=CreateSolidBrush(rgb);let old=SelectObject(dc,fill);let pen=CreatePen(PS_SOLID,px(1).max(1),if draw.itemState&ODS_DISABLED!=0{0x00606062}else{FG});let oldpen=SelectObject(dc,pen);
+            RoundRect(dc,r.left+px(4),r.top+px(4),r.right-px(4),r.bottom-px(4),px(8),px(8));SelectObject(dc,oldpen);SelectObject(dc,old);DeleteObject(pen);DeleteObject(fill);
+            if draw.itemState&ODS_FOCUS!=0&&draw.itemState&ODS_NOFOCUSRECT==0 {let mut focus=r;InflateRect(&mut focus,-px(1),-px(1));DrawFocusRect(dc,&focus);}return 1;
         }
         if id==EMPTY{
             if let Some(p)=&mut self.painter{let r=draw.rcItem;let center=(r.left+r.right)/2;let icon=RECT{left:center-24,top:r.top+8,right:center+24,bottom:r.top+56};p.image(draw.hDC,&icon,if matches!(self.kind,Kind::History){"document-open-recent-symbolic"}else{"system-search-symbolic"});let text=if self.history_rx.is_some(){tr("Loading…")}else if matches!(self.kind,Kind::History){tr("No Watch History")}else{tr("No Results Found")};let bounds=RECT{left:r.left,top:r.top+64,right:r.right,bottom:r.bottom};p.text(draw.hwndItem,draw.hDC,&bounds,&text,16,true,true,0xffb0b0b5);}return 1;
