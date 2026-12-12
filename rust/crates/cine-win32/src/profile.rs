@@ -126,8 +126,8 @@ impl Profile {
     /// Apply all playback preferences. For individual changes, use apply_setting
     /// with the observed mpv property to retain custom hardware decoder drivers.
     /// Window-only settings (offload, clicks, maximization, etc.) stay with UI.
-    pub fn apply_live(&self, player: &cine_mpv::Player) {
-        for key in LIVE_KEYS { self.apply_setting(player, key, None); }
+    pub fn apply_live(&self, player: &cine_mpv::Player, current_hwdec: Option<&Value>) {
+        for key in LIVE_KEYS { self.apply_setting(player, key, if *key == "hwdec" { current_hwdec } else { None }); }
         self.apply_setting(player, "normalize-volume", None);
         self.apply_loop(player);
     }

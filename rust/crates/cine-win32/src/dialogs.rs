@@ -3,7 +3,7 @@
 //! Call `update(&properties)` when the owner's mpv event pump receives properties
 //! to keep an open playlist current. Never hold the owner's RefCell borrow while
 //! calling `show`: this function dispatches messages for the entire UI thread.
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, VecDeque}, ffi::c_void, mem::{size_of, zeroed}, path::PathBuf, ptr::{null, null_mut}, rc::Rc, sync::mpsc};
+use std::{cell::RefCell, collections::{BTreeMap, HashMap, VecDeque}, ffi::c_void, mem::{size_of, zeroed}, path::PathBuf, ptr::{null, null_mut}, rc::Rc, sync::mpsc};
 use gio::prelude::*;
 use serde_json::{json, Value};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::{*, Dialogs::*}, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
@@ -62,17 +62,19 @@ const PLUS_FIELD: usize = 4000;
 const PICK_FIELD: usize = 5000;
 const RATIOS: [&str; 10] = ["Original", "16:9", "4:3", "1:1", "16:10", "2.00:1", "2.21:1", "2.35:1", "2.39:1", "5:4"];
 const RATIO_VALUES: [f64; 10] = [-1.0,16.0/9.0,4.0/3.0,1.0,1.6,2.0,2.21,2.35,2.39,1.25];
-thread_local! { static ACTIVE: Cell<*const RefCell<Dialog>> = const { Cell::new(null()) }; }
+thread_local! { static ACTIVE: RefCell<Vec<*const RefCell<Dialog>>> = const { RefCell::new(Vec::new()) }; }
 
 /// Forward the latest owner properties while a modal dialog is open. Call only
 /// on the UI thread. This copies values and queues work, never reenters Win32.
 pub fn update(properties: &HashMap<String, Value>) {
     ACTIVE.with(|active| unsafe {
-        if let Some(cell) = active.get().as_ref() {
-            if let Ok(mut d) = cell.try_borrow_mut() {
-                let changed = d.snapshot.properties.get("playlist") != properties.get("playlist") || d.snapshot.properties.get("playlist-pos") != properties.get("playlist-pos");
-                d.snapshot.properties = properties.clone();
-                if changed { d.events.borrow_mut().push_back(Event::Refresh); }
+        for pointer in active.borrow().iter() {
+            if let Some(cell) = pointer.as_ref() {
+                if let Ok(mut d) = cell.try_borrow_mut() {
+                    let changed = d.snapshot.properties.get("playlist") != properties.get("playlist") || d.snapshot.properties.get("playlist-pos") != properties.get("playlist-pos");
+                    d.snapshot.properties = properties.clone();
+                    if changed { d.events.borrow_mut().push_back(Event::Refresh); }
+                }
             }
         }
     });
@@ -87,7 +89,7 @@ struct Field { key: &'static str, kind: FieldType, setting: bool, default: Value
 struct Control { hwnd: HWND, id:usize, x:i32, y:i32, w:i32, h:i32, stretch:bool, bottom:bool }
 enum Event { Command(usize,u16), Resize, Scroll(u16), Wheel(i16), Refresh, Tick, Close, Drop(HDROP), UrlDialog, Pointer(u32,i32,i32), Context(i32,i32), AddMenu }
 #[derive(Clone)]
-struct DragRow { id:Option<i64>, path:String, index:usize, x:i32, y:i32, target:usize, active:bool }
+struct DragRow { id:Option<i64>, path:String, index:usize, x:i32, y:i32, target:usize, active:bool, moved:bool, remove:bool }
 struct PlaylistRow { index:usize, id:Option<i64>, path:String, title:String, playing:bool }
 struct Dialog {
     hwnd: HWND, owner: HWND, pointer: *const RefCell<Dialog>, snapshot: Snapshot, kind:Kind,
@@ -100,8 +102,8 @@ struct Dialog {
 impl Drop for Dialog { fn drop(&mut self) { unsafe { if !self.font.is_null() {DeleteObject(self.font);} if !self.brush.is_null() {DeleteObject(self.brush);} } } }
 struct OwnerGuard { owner:HWND, enabled:bool, focus:HWND }
 impl Drop for OwnerGuard { fn drop(&mut self) { unsafe { if IsWindow(self.owner)!=0 { if self.enabled {EnableWindow(self.owner,1); SetActiveWindow(self.owner);} if IsWindow(self.focus)!=0 {SetFocus(self.focus);} } } } }
-struct ActiveGuard(*const RefCell<Dialog>);
-impl Drop for ActiveGuard { fn drop(&mut self) { ACTIVE.with(|a|a.set(self.0)); } }
+struct ActiveGuard;
+impl Drop for ActiveGuard { fn drop(&mut self) { ACTIVE.with(|a| {a.borrow_mut().pop();}); } }
 
 /// Show a responsive, owned modal window. Invalid/destroyed owners and failed
 /// window creation return no actions. Escape/caption close preserve live edits.
@@ -146,7 +148,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     state.get_mut().layout();
     let _owner_guard=OwnerGuard {owner,enabled:!owner.is_null()&&IsWindowEnabled(owner)!=0,focus:GetFocus()};
     if !owner.is_null() {EnableWindow(owner,0);}
-    let previous=ACTIVE.with(|a|a.replace(pointer));let _active=ActiveGuard(previous);
+    ACTIVE.with(|a|a.borrow_mut().push(pointer));let _active=ActiveGuard;
     SetTimer(hwnd,1,100,None);
     ShowWindow(hwnd,SW_SHOW);SetForegroundWindow(hwnd);
     let first=if matches!(kind,Kind::Url{..}) {state.borrow().item(URL)} else {GetNextDlgTabItem(hwnd,null_mut(),0)};
@@ -158,7 +160,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
         if result<=0 {if result==0 {quit=Some(msg.wParam as i32);}break;}
         let belongs=msg.hwnd==hwnd || IsChild(hwnd,msg.hwnd)!=0;
             if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_F as usize && GetKeyState(VK_CONTROL as i32)<0 && matches!(kind,Kind::Playlist){state.borrow().events.borrow_mut().push_back(Event::Command(HEADER_SEARCH,0));}
-        else if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE as usize { let mut d=state.borrow_mut();if d.drag.take().is_some() {ReleaseCapture();InvalidateRect(d.item(LIST),null(),0);}else if d.search_open {d.search_open=false;d.set_text(SEARCH,"");d.layout();}else{d.closed=true;} }
+        else if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE as usize { let mut d=state.borrow_mut();if !d.cancel_drag() {if d.search_open {d.search_open=false;d.set_text(SEARCH,"");d.layout();}else{d.closed=true;}} }
         else if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN as usize && (matches!(kind,Kind::Url{..}) || msg.hwnd==state.borrow().item(LIST)) {
             state.borrow().events.borrow_mut().push_back(Event::Command(if matches!(kind,Kind::Url{..}) {ACCEPT}else{PLAY},0));
         } else if IsDialogMessageW(hwnd,&msg)==0 {TranslateMessage(&msg);DispatchMessageW(&msg);}
@@ -175,8 +177,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
         previous_focus=focus;
         if !owner.is_null()&&IsWindow(owner)==0 {break;}
     }
-    let field_count=state.borrow().fields.len();
-    if IsWindow(hwnd)!=0 {for n in 0..field_count {state.borrow_mut().commit_field(n);}}
+    if IsWindow(hwnd)!=0 {state.borrow_mut().commit_editable_fields();}
     if IsWindow(hwnd)!=0 {KillTimer(hwnd,1);DestroyWindow(hwnd);}
     if let Some(code)=quit {PostQuitMessage(code);}
     std::mem::take(&mut state.get_mut().actions)
@@ -267,10 +268,13 @@ self.sync_resets();self.empty_state();
         InvalidateRect(self.hwnd,null(),1);
     }
     unsafe fn reveal_focus(&mut self,focus:HWND) {
-        let Some(control)=self.controls.iter().find(|c|c.hwnd==focus&&!c.bottom) else{return;};
-        let mut rect:RECT=zeroed();GetClientRect(self.hwnd,&mut rect);let visible=(rect.bottom*96/self.dpi-62).max(1);
-        let next=if control.y<self.scroll {control.y}else if control.y+control.h.min(36)>self.scroll+visible {control.y+control.h.min(36)-visible}else{self.scroll};
-        if next!=self.scroll {self.scroll=next;self.layout();}
+        if !self.controls.iter().any(|c|c.hwnd==focus&&!c.bottom&&c.id!=CLOSE) || matches!(self.kind,Kind::Playlist|Kind::History) {return;}
+        let mut client:RECT=zeroed();GetClientRect(self.hwnd,&mut client);
+        let mut rect:RECT=zeroed();if GetWindowRect(focus,&mut rect)==0 {return;}
+        MapWindowPoints(null_mut(),self.hwnd,(&mut rect as *mut RECT).cast(),2);
+        let top=52*self.dpi/96;let bottom=client.bottom-8*self.dpi/96;
+        let delta=if rect.top<top {rect.top-top}else if rect.bottom>bottom {rect.bottom-bottom}else{0};
+        if delta!=0 {let offset=if delta>0 {(delta*96+self.dpi-1)/self.dpi}else{(delta*96-self.dpi+1)/self.dpi};self.scroll+=offset;self.layout();}
     }
     unsafe fn add_field(&mut self,key:&'static str,label:&str,kind:FieldType,setting:bool,default:Value,y:i32)->Result<(),String> {
         let value=if setting {let v=self.snapshot.settings.value(key);if let Some(b)=v.get::<bool>() {json!(b)}else if let Some(n)=v.get::<i32>() {json!(n)}else if let Some(n)=v.get::<u32>() {json!(n)}else if let Some(n)=v.get::<f64>() {json!(n)}else {json!(v.str().unwrap_or(""))}}else{let v=self.value(key);if v.is_null() {default.clone()}else{v}};
@@ -338,7 +342,10 @@ self.sync_resets();self.empty_state();
         self.content_height=y+16;Ok(())
     }
     unsafe fn refresh_playlist(&mut self) {
-        if self.drag.as_ref().is_some_and(|d|d.active){return;}
+        // Keep the pressed row and drop targets stable until the gesture ends.
+        if self.drag.is_some(){return;}
+        let h=self.item(LIST);let top=SendMessageW(h,LB_GETTOPINDEX,0,0).max(0) as usize;
+        let top_id=self.rows.get(top).copied().flatten().and_then(|n|self.playlist.get(n)).and_then(|r|r.id);
         let selected=self.selected().and_then(|n|self.playlist.get(n)).and_then(|r|r.id);
         let query=normalized(self.text(SEARCH).trim());
         let playlist=self.value("playlist");let pos=numeric(&self.value("playlist-pos"),-1.0) as i64;
@@ -346,10 +353,12 @@ self.sync_resets();self.empty_state();
             let path=v["filename"].as_str()?.to_owned();let entry=cine_core::PlaylistEntry {filename:path.clone(),title:v["title"].as_str().map(str::to_owned)};
             Some(PlaylistRow {index:i,id:v["id"].as_i64(),path,title:entry.display_title().into(),playing:v["playing"].as_bool().unwrap_or(i as i64==pos)})
         }).collect();
-        let h=self.item(LIST);SendMessageW(h,WM_SETREDRAW,0,0);SendMessageW(h,LB_RESETCONTENT,0,0);self.rows.clear();
-        let mut select=None;
-        for (i,row) in self.playlist.iter().enumerate() {if !normalized(&row.title).contains(&query) {continue;}if selected.is_some()&&selected==row.id {select=Some(self.rows.len());}let label=row.title.clone();SendMessageW(h,LB_ADDSTRING,0,wide(&label).as_ptr() as isize);self.rows.push(Some(i));}
-        if let Some(n)=select {SendMessageW(h,LB_SETCURSEL,n,0);}SendMessageW(h,WM_SETREDRAW,1,0);InvalidateRect(h,null(),1);
+        SendMessageW(h,WM_SETREDRAW,0,0);SendMessageW(h,LB_RESETCONTENT,0,0);self.rows.clear();
+        let mut select=None;let mut restore_top=None;
+        for (i,row) in self.playlist.iter().enumerate() {if !normalized(&row.title).contains(&query) {continue;}if selected.is_some()&&selected==row.id {select=Some(self.rows.len());}if top_id.is_some()&&top_id==row.id {restore_top=Some(self.rows.len());}let label=row.title.clone();SendMessageW(h,LB_ADDSTRING,0,wide(&label).as_ptr() as isize);self.rows.push(Some(i));}
+        if let Some(n)=select {SendMessageW(h,LB_SETCURSEL,n,0);}
+        if !self.rows.is_empty() {SendMessageW(h,LB_SETTOPINDEX,restore_top.unwrap_or(top.min(self.rows.len()-1)),0);}
+        SendMessageW(h,WM_SETREDRAW,1,0);InvalidateRect(h,null(),1);
         SendMessageW(h,LB_SETHORIZONTALEXTENT,1400*self.dpi as usize/96,0);
         self.status(&if self.rows.is_empty() {tr("No Results Found")}else{format!("{} {}",self.rows.len(),crate::i18n::plural("item","items",self.rows.len() as u32))});
         EnableWindow(self.item(EXPORT),(!self.playlist.is_empty()) as i32);self.empty_state();self.selection_changed();
@@ -401,7 +410,7 @@ self.sync_resets();self.empty_state();
         if id>=FIRST_FIELD&&id<FIRST_FIELD+self.fields.len() {let n=id-FIRST_FIELD;let field=self.fields[n].clone();if (matches!(field.kind,FieldType::Bool)&&notification==BN_CLICKED as u16) {let next=!self.fields[n].value.as_bool().unwrap_or(false);self.write_field(n,json!(next));return;}if (matches!(field.kind,FieldType::Choice(_))&&notification==CBN_SELCHANGE as u16)||(!matches!(field.kind,FieldType::Bool|FieldType::Choice(_))&&notification==EN_KILLFOCUS as u16) {self.commit_field(n);}return;}
         for (base,op) in [(RESET_FIELD,0),(MINUS_FIELD,-1),(PLUS_FIELD,1),(PICK_FIELD,2)] {if id>=base&&id<base+self.fields.len() {let n=id-base;if op==0 {let value=self.fields[n].default.clone();self.write_field(n,value);}else if op==2 {}else if let FieldType::Number{min,max,step}=self.fields[n].kind {let old=self.text(FIRST_FIELD+n).parse::<f64>().unwrap_or(numeric(&self.fields[n].value,0.0));let next=((old+step*op as f64).clamp(min,max)*10000.0).round()/10000.0;self.write_field(n,json!(next));}return;}}
         match id {
-            CLOSE=> {for n in 0..self.fields.len() {if !matches!(self.fields[n].kind,FieldType::Bool|FieldType::Choice(_)) {self.commit_field(n);}}self.closed=true;}
+            CLOSE=> {self.commit_editable_fields();self.closed=true;}
             HEADER_ADD=>self.events.borrow_mut().push_back(Event::AddMenu),
             HEADER_SEARCH=>{self.search_open=!self.search_open;if !self.search_open{self.set_text(SEARCH,"");self.refresh_playlist();}self.layout();if self.search_open{SetFocus(self.item(SEARCH));}},
             SEARCH if notification==EN_CHANGE as u16=>self.refresh_playlist(),
@@ -422,9 +431,16 @@ self.sync_resets();self.empty_state();
             133=>self.flip(Some(0)),134=>self.flip(Some(1)),135=>self.flip(None),_=>{}
         }
     }
-    unsafe fn play(&mut self) {let Some(n)=self.selected() else{return;};if matches!(self.kind,Kind::Playlist) {if let Some(row)=self.playlist.get(n) {let index=row.index;self.set("playlist-pos",&index.to_string());self.set("pause","no");self.closed=true;}}else if let Some(row)=self.history.get(n) {self.actions.push(Action::Open(vec![row.path.clone()],false));self.actions.push(Action::Set("pause".into(),"no".into()));self.closed=true;}}
-    unsafe fn remove(&mut self) {let Some(n)=self.selected() else{return;};if matches!(self.kind,Kind::Playlist) {let Some(row)=self.playlist.get(n) else{return;};let index=row.index;let mut list=self.value("playlist").as_array().cloned().unwrap_or_default();if index>=list.len() {return;}let pos=numeric(&self.value("playlist-pos"),-1.0) as i64;if index>0&&index+1==list.len()&&pos==index as i64 {self.set("playlist-pos",&(index-1).to_string());}self.command(&["playlist-remove",&index.to_string()]);list.remove(index);self.snapshot.properties.insert("playlist".into(),json!(list));self.refresh_playlist();}else if n<self.history.len() {let entry=self.history.remove(n);self.actions.push(Action::RemoveHistory(entry.path,entry.time));self.populate_history();}}
-    unsafe fn reorder(&mut self,down:bool) {let Some(n)=self.selected() else{return;};let Some(row)=self.playlist.get(n) else{return;};let index=row.index;let mut list=self.value("playlist").as_array().cloned().unwrap_or_default();if index>=list.len()||(!down&&index==0)||(down&&index+1>=list.len()) {return;}let target=if down {index+1}else{index-1};self.command(&["playlist-move",&index.to_string(),&(if down {index+2}else{index-1}).to_string()]);list.swap(index,target);self.snapshot.properties.insert("playlist".into(),json!(list));self.refresh_playlist();}
+    fn resolve_playlist_row(&self,row:&PlaylistRow)->Option<usize> {
+        let list=self.snapshot.properties.get("playlist")?.as_array()?;
+        if let Some(id)=row.id {list.iter().position(|v|v["id"].as_i64()==Some(id))}else{list.get(row.index).filter(|v|v["filename"].as_str()==Some(row.path.as_str())).map(|_|row.index)}
+    }
+    unsafe fn play(&mut self) {let Some(n)=self.selected() else{return;};if matches!(self.kind,Kind::Playlist) {if let Some(index)=self.playlist.get(n).and_then(|row|self.resolve_playlist_row(row)) {self.set("playlist-pos",&index.to_string());self.set("pause","no");self.closed=true;}}else if let Some(row)=self.history.get(n) {self.actions.push(Action::Open(vec![row.path.clone()],false));self.actions.push(Action::Set("pause".into(),"no".into()));self.closed=true;}}
+    unsafe fn remove(&mut self) {let Some(n)=self.selected() else{return;};if matches!(self.kind,Kind::Playlist) {let Some(index)=self.playlist.get(n).and_then(|row|self.resolve_playlist_row(row)) else{return;};let mut list=self.value("playlist").as_array().cloned().unwrap_or_default();let pos=numeric(&self.value("playlist-pos"),-1.0) as i64;if index>0&&index+1==list.len()&&pos==index as i64 {self.set("playlist-pos",&(index-1).to_string());}self.command(&["playlist-remove",&index.to_string()]);list.remove(index);self.snapshot.properties.insert("playlist".into(),json!(list));self.refresh_playlist();}else if n<self.history.len() {let entry=self.history.remove(n);self.actions.push(Action::RemoveHistory(entry.path,entry.time));self.populate_history();}}
+    unsafe fn reorder(&mut self,down:bool) {let Some(n)=self.selected() else{return;};let Some(index)=self.playlist.get(n).and_then(|row|self.resolve_playlist_row(row)) else{return;};let mut list=self.value("playlist").as_array().cloned().unwrap_or_default();if (!down&&index==0)||(down&&index+1>=list.len()) {return;}let target=if down {index+1}else{index-1};self.command(&["playlist-move",&index.to_string(),&(if down {index+2}else{index-1}).to_string()]);list.swap(index,target);self.snapshot.properties.insert("playlist".into(),json!(list));self.refresh_playlist();}
+    unsafe fn commit_editable_fields(&mut self) {
+        for n in 0..self.fields.len() {if matches!(self.fields[n].kind,FieldType::Text|FieldType::Number{..}|FieldType::Color|FieldType::Font) {self.commit_field(n);}}
+    }
     unsafe fn commit_field(&mut self,n:usize) {
         let f=self.fields[n].clone();let id=FIRST_FIELD+n;
         let value=match f.kind {

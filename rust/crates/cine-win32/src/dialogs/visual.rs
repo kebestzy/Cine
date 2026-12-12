@@ -3,14 +3,14 @@
 //! subclasses are queued: no modal menu/picker runs while Dialog is borrowed.
 use super::*;
 
-pub(super) unsafe extern "system" fn list_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,data:usize)->LRESULT {
+pub(super) unsafe extern "system" fn list_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,_data:usize)->LRESULT {
     if msg==WM_NCDESTROY {RemoveWindowSubclass(hwnd,Some(list_proc),1);return DefSubclassProc(hwnd,msg,wp,lp);}
-    let pointer=data as *const RefCell<Dialog>;
-    let queue=pointer.as_ref().and_then(|d|d.try_borrow().ok().map(|d|d.events.clone()));
-    if let Some(queue)=queue {
+    // Capture notifications can arrive synchronously while Dialog is borrowed.
+    let queue=GetPropW(GetParent(hwnd),wide("Cine.Dialog.Queue").as_ptr()) as *const RefCell<VecDeque<Event>>;
+    if let Some(queue)=queue.as_ref() {
         let x=(lp as u16) as i16 as i32;let y=((lp>>16) as u16) as i16 as i32;
         match msg {
-            WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|WM_CAPTURECHANGED=>{queue.borrow_mut().push_back(Event::Pointer(msg,x,y));if msg!=WM_MOUSEMOVE{return 0;}}
+            WM_LBUTTONDOWN|WM_LBUTTONUP|WM_MOUSEMOVE|WM_CAPTURECHANGED|WM_CANCELMODE=>{queue.borrow_mut().push_back(Event::Pointer(msg,x,y));if msg!=WM_MOUSEMOVE{return 0;}}
             WM_CONTEXTMENU=>{queue.borrow_mut().push_back(Event::Context(x,y));return 0;}
             WM_KEYDOWN if wp==VK_DELETE as usize=>{queue.borrow_mut().push_back(Event::Command(REMOVE,0));return 0;}
             _=>{}
@@ -27,7 +27,7 @@ pub(super) unsafe fn dispatch_event(state:&RefCell<Dialog>,event:Event) {
         Event::UrlDialog=>{
             let (owner,snapshot)={let d=state.borrow();(d.hwnd,d.snapshot.clone())};
             let actions=show(owner,Kind::Url{append:true},&snapshot);
-            let mut d=state.borrow_mut();for action in actions {if let Action::Open(paths,append)=action{d.open_live(&paths,append);}else{d.actions.push(action);}}
+            let mut d=state.borrow_mut();for action in actions {if let Action::Open(paths,append)=action{d.open_live(&paths,append);}else{d.actions.push(action);}}d.refresh_playlist();
         }
         Event::AddMenu=>{
             let owner=state.borrow().hwnd;let mut at=POINT{x:18,y:48};ClientToScreen(owner,&mut at);
@@ -178,24 +178,36 @@ impl Dialog {
         if self.drag.as_ref().is_some_and(|d|d.active&&d.target==draw.itemID as usize){let marker=RECT{left:r.left+px(2),right:r.right-px(2),top:r.top,bottom:r.top+px(2)};let brush=CreateSolidBrush(FG);FillRect(dc,&marker,brush);DeleteObject(brush);}
         if draw.itemState&ODS_FOCUS!=0{let mut focus=r;InflateRect(&mut focus,-px(4),-px(4));DrawFocusRect(dc,&focus);}
     }
+    pub(super) unsafe fn cancel_drag(&mut self)->bool {
+        let canceled=self.drag.take().is_some();
+        if canceled {if GetCapture()==self.item(LIST) {ReleaseCapture();}if matches!(self.kind,Kind::Playlist) {self.refresh_playlist();}InvalidateRect(self.item(LIST),null(),0);}
+        canceled
+    }
     pub(super) unsafe fn list_pointer(&mut self,msg:u32,x:i32,y:i32){
         let list=self.item(LIST);let hit=SendMessageW(list,LB_ITEMFROMPOINT,0,(((y as u16 as u32)<<16)|(x as u16 as u32)) as isize);let visible=(hit as usize&0xffff).min(self.rows.len().saturating_sub(1));
+        let mut bounds:RECT=zeroed();GetClientRect(list,&mut bounds);
+        let remove=matches!(self.kind,Kind::History)&&x>=bounds.right-44*self.dpi/96;
+        let threshold=6*self.dpi/96;
         match msg{
-            WM_LBUTTONDOWN=>{if (hit as usize>>16)!=0||self.rows.is_empty(){return;}SetFocus(list);SendMessageW(list,LB_SETCURSEL,visible,0);if let Some(n)=self.rows[visible]{if matches!(self.kind,Kind::Playlist){let row=&self.playlist[n];self.drag=Some(DragRow{id:row.id,path:row.path.clone(),index:row.index,x,y,target:visible,active:false});}else{self.drag=Some(DragRow{id:None,path:self.history[n].path.clone(),index:n,x,y,target:visible,active:false});}SetCapture(list);}}
-            WM_MOUSEMOVE=>{if let Some(drag)=&mut self.drag{if (x-drag.x).abs()+(y-drag.y).abs()>6*self.dpi/96&&matches!(self.kind,Kind::Playlist){drag.active=true;}drag.target=visible;if drag.active{let mut r:RECT=zeroed();GetClientRect(list,&mut r);let top=SendMessageW(list,LB_GETTOPINDEX,0,0).max(0) as usize;if y<16{SendMessageW(list,LB_SETTOPINDEX,top.saturating_sub(1),0);}else if y>r.bottom-16{SendMessageW(list,LB_SETTOPINDEX,(top+1).min(self.rows.len().saturating_sub(1)),0);}}InvalidateRect(list,null(),0);}}
-            WM_LBUTTONUP=>{let drag=self.drag.take();ReleaseCapture();if let Some(drag)=drag{
-                if drag.active{let source=self.playlist.iter().position(|r|drag.id.map_or(r.index==drag.index&&r.path==drag.path,|id|r.id==Some(id)));let target=self.rows.get(drag.target).copied().flatten();if let(Some(source),Some(target))=(source,target){self.move_row(source,target);}}
-                else if (hit as usize>>16)==0&&self.rows.get(visible).copied().flatten().is_some(){if matches!(self.kind,Kind::History){let mut r:RECT=zeroed();GetClientRect(list,&mut r);if x>=r.right-44*self.dpi/96{self.remove();}else{self.play();}}else{self.play();}}
-            }InvalidateRect(list,null(),0);}
-            WM_CAPTURECHANGED=>{self.drag=None;InvalidateRect(list,null(),0);}
+            WM_LBUTTONDOWN=>{if self.cancel_drag(){return;}if (hit as usize>>16)!=0||self.rows.is_empty(){return;}SetFocus(list);SendMessageW(list,LB_SETCURSEL,visible,0);if let Some(n)=self.rows[visible]{if matches!(self.kind,Kind::Playlist){let row=&self.playlist[n];self.drag=Some(DragRow{id:row.id,path:row.path.clone(),index:row.index,x,y,target:visible,active:false,moved:false,remove:false});}else{self.drag=Some(DragRow{id:None,path:self.history[n].path.clone(),index:n,x,y,target:visible,active:false,moved:false,remove});}SetCapture(list);}}
+            WM_MOUSEMOVE=>{if let Some(drag)=&mut self.drag{drag.moved|=(x-drag.x).abs()+(y-drag.y).abs()>threshold;drag.active=drag.moved&&matches!(self.kind,Kind::Playlist);drag.target=visible;if drag.active{let top=SendMessageW(list,LB_GETTOPINDEX,0,0).max(0) as usize;if y<16{SendMessageW(list,LB_SETTOPINDEX,top.saturating_sub(1),0);}else if y>bounds.bottom-16{SendMessageW(list,LB_SETTOPINDEX,(top+1).min(self.rows.len().saturating_sub(1)),0);}}InvalidateRect(list,null(),0);}}
+            WM_LBUTTONUP=>{let drag=self.drag.take();if GetCapture()==list {ReleaseCapture();}if let Some(drag)=drag{
+                if drag.active {if (hit as usize>>16)==0 {let source=self.playlist.iter().position(|r|drag.id.map_or(r.index==drag.index&&r.path==drag.path,|id|r.id==Some(id)));let target=self.rows.get(visible).copied().flatten();if let(Some(source),Some(target))=(source,target){self.move_row(source,target);}}}
+                else if !drag.moved&&(x-drag.x).abs()+(y-drag.y).abs()<=threshold&&(hit as usize>>16)==0&&drag.remove==remove {
+                    if let Some(n)=self.rows.get(visible).copied().flatten() {
+                        let same=if matches!(self.kind,Kind::History){self.history.get(n).is_some_and(|r|n==drag.index&&r.path==drag.path)}else{self.playlist.get(n).is_some_and(|r|drag.id.map_or(r.index==drag.index&&r.path==drag.path,|id|r.id==Some(id)))};
+                        if same {SendMessageW(list,LB_SETCURSEL,visible,0);if remove {self.remove();}else{self.play();}}
+                    }
+                }
+            }if matches!(self.kind,Kind::Playlist) {self.refresh_playlist();}InvalidateRect(list,null(),0);}
+            WM_CAPTURECHANGED|WM_CANCELMODE=>{self.cancel_drag();}
             _=>{}
         }
     }
     unsafe fn move_row(&mut self,source:usize,target:usize){
         let Some(source_row)=self.playlist.get(source)else{return;};let Some(target_row)=self.playlist.get(target)else{return;};
+        let(Some(from),Some(to))=(self.resolve_playlist_row(source_row),self.resolve_playlist_row(target_row))else{return;};if from==to{return;}
         let mut list=self.value("playlist").as_array().cloned().unwrap_or_default();
-        let resolve=|row:&PlaylistRow|if let Some(id)=row.id{list.iter().position(|v|v["id"].as_i64()==Some(id))}else{list.get(row.index).filter(|v|v["filename"].as_str()==Some(&row.path)).map(|_|row.index)};
-        let(Some(from),Some(to))=(resolve(source_row),resolve(target_row))else{return;};if from==to{return;}
         self.command(&["playlist-move",&from.to_string(),&(if from<to{to+1}else{to}).to_string()]);let row=list.remove(from);list.insert(to,row);self.snapshot.properties.insert("playlist".into(),json!(list));self.refresh_playlist();
     }
 }
