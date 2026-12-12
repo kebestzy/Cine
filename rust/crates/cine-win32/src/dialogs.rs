@@ -206,6 +206,7 @@ unsafe extern "system" { fn DwmSetWindowAttribute(hwnd:HWND,attribute:u32,value:
 unsafe extern "system" { fn SetWindowTheme(hwnd:HWND,sub_app:*const u16,sub_id:*const u16)->i32; }
 unsafe fn dark_title(hwnd:HWND) {let enabled=1i32;DwmSetWindowAttribute(hwnd,20,(&enabled as *const i32).cast(),4);}
 unsafe extern "system" fn window_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT {
+    if let Some(result)=crate::menu::handle_message(msg,wp,lp){return result;}
     // Frame calculation can reenter during creation/layout while Dialog is borrowed.
     // Retain native side/bottom borders and scrollbar space, but give the caption
     // area to our header. WS_THICKFRAME/WS_SYSMENU retain resizing and Alt+F4.

@@ -59,6 +59,8 @@ Follow-up build `6454fd7` (native run `48954343642`, all four workflows green) p
 
 The next source revision also adds an opacity slider to the existing system RGB chooser, preserving Cancel and the full #AARRGGBB value. It does not establish GTK color-dialog visual parity. Detailed GTK sheet/widget appearance, menu styling, transitions, mixed DPI and accessibility still require acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
 
+Additional source follow-up adds dark owner-drawn HMENU item interiors for main/track/chapter/add/context menus, retaining native keyboard tracking, string-based accessibility, checked/disabled state and command dispatch after borrows are released. Window message routing recognizes registered menu item tokens before borrowing application state. Windows still supplies the outer menu frame/shadow. While a modal is active, feedback/hover/thumbnail popups are dismissed and layout does not raise overlays above it. LANGUAGE fallback direction now follows the first available catalog, including `zz:ar`. These changes await their own built acceptance.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.

@@ -66,6 +66,11 @@ pub(super) unsafe extern "system" fn list_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LP
     DefSubclassProc(hwnd,msg,wp,lp)
 }
 
+unsafe fn track_menu(owner:HWND,items:Vec<(usize,&str,bool)>,x:i32,y:i32)->usize {
+    let items=items.into_iter().map(|(id,label,enabled)|crate::menu::Item{id,label:tr(label).replace('&',"&&"),shortcut:String::new(),checked:false,enabled}).collect();
+    match crate::menu::Popup::new(owner,items){Ok(menu)=>menu.track(x,y,crate::i18n::is_rtl()),Err(error)=>{eprintln!("Popup: {error}");0}}
+}
+
 /// This function is called by the outer pump, after all state borrows ended.
 /// File/color/font/menu dialogs pump the owner thread, so borrowed state must
 /// never cross one of those calls.
@@ -78,8 +83,7 @@ pub(super) unsafe fn dispatch_event(state:&RefCell<Dialog>,event:Event) {
         }
         Event::AddMenu=>{
             let owner=state.borrow().hwnd;let mut at=POINT{x:18,y:48};ClientToScreen(owner,&mut at);
-            let menu=CreatePopupMenu();for (id,text) in [(ADD_FILES,"Add Files"),(ADD_FOLDER,"Add Folder"),(ADD_URL,"Add URL")]{AppendMenuW(menu,MF_STRING,id,wide(&tr(text)).as_ptr());}
-            let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,at.x,at.y,0,owner,null()) as usize;DestroyMenu(menu);
+            let id=track_menu(owner,vec![(ADD_FILES,"Add Files",true),(ADD_FOLDER,"Add Folder",true),(ADD_URL,"Add URL",true)],at.x,at.y);
             if id!=0 {dispatch_event(state,Event::Command(id,0));}
         }
         Event::Context(mut x,mut y)=>{
@@ -91,11 +95,10 @@ pub(super) unsafe fn dispatch_event(state:&RefCell<Dialog>,event:Event) {
                 (d.hwnd,list,d.kind,path.is_some_and(cine_core::is_local_path),n>0,n+1<d.playlist.len())
             };
             if x==-1&&y==-1 {let selected=SendMessageW(list,LB_GETCURSEL,0,0);let mut r:RECT=zeroed();SendMessageW(list,LB_GETITEMRECT,selected as usize,(&mut r as *mut RECT) as isize);let mut p=POINT{x:r.left+24,y:r.bottom};ClientToScreen(list,&mut p);x=p.x;y=p.y;}
-            let menu=CreatePopupMenu();
-            for (id,text,enabled) in [(PLAY,"Play",true),(LOCATION,"Open Item Location",local)]{AppendMenuW(menu,MF_STRING|if enabled{0}else{MF_GRAYED},id,wide(&tr(text)).as_ptr());}
-            if matches!(kind,Kind::Playlist){for (id,text,enabled) in [(UP,"Move Up",can_up),(DOWN,"Move Down",can_down)]{AppendMenuW(menu,MF_STRING|if enabled{0}else{MF_GRAYED},id,wide(&tr(text)).as_ptr());}}
-            AppendMenuW(menu,MF_SEPARATOR,0,null());AppendMenuW(menu,MF_STRING,REMOVE,wide(&tr(if matches!(kind,Kind::Playlist){"Remove from Playlist"}else{"Remove from History"})).as_ptr());
-            let id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,x,y,0,owner,null()) as usize;DestroyMenu(menu);
+            let mut items=vec![(PLAY,"Play",true),(LOCATION,"Open Item Location",local)];
+            if matches!(kind,Kind::Playlist){items.extend([(UP,"Move Up",can_up),(DOWN,"Move Down",can_down)]);}
+            items.extend([(0,"",false),(REMOVE,if matches!(kind,Kind::Playlist){"Remove from Playlist"}else{"Remove from History"},true)]);
+            let id=track_menu(owner,items,x,y);
             if id!=0{dispatch_event(state,Event::Command(id,0));}
         }
         Event::Command(id,_) if matches!(id,ADD_FILES|ADD_FOLDER|EXPORT|CLEAR)=>{

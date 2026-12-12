@@ -13,6 +13,8 @@ mod i18n;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
+mod menu;
+#[cfg(windows)]
 mod scrim;
 #[cfg(windows)]
 mod preview;

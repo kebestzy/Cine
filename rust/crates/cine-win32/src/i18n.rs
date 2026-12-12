@@ -23,12 +23,26 @@ pub fn initialize(root: &Path) {
     let _ = gettextrs::bind_textdomain_codeset("cine", "UTF-8");
     let _ = gettextrs::textdomain("cine");
     let _ = gettextrs::bindtextdomain("iso_639-2", root);
-    let name = language.split([':', '.', '_', '-']).next().unwrap_or("en");
-    let _ = RTL.set(matches!(name, "ar" | "he" | "fa" | "ur" | "ps" | "dv" | "yi"));
+    let name = direction_language(root, &language);
+    let _ = RTL.set(matches!(name.as_str(), "ar" | "he" | "fa" | "ur" | "ps" | "dv" | "yi"));
     // UCRT's LC_NUMERIC is category 4. POSIX category IDs from gettext-rs do
     // not match UCRT here; libmpv requires C before main/preview mpv_create.
     unsafe extern "C" { fn setlocale(category: i32, locale: *const i8) -> *mut i8; }
     unsafe { setlocale(4, b"C\0".as_ptr().cast()); }
+}
+// Direction follows the first usable catalog in GNU LANGUAGE fallback order.
+// A missing prefix such as zz:ar must still mirror the selected Arabic UI.
+fn direction_language(root: &Path, language: &str) -> String {
+    for candidate in language.split(':').filter(|s| !s.is_empty()) {
+        let locale = candidate.split('.').next().unwrap_or(candidate).replace('-', "_");
+        let base = locale.split(['_', '@']).next().unwrap_or("en");
+        if matches!(base, "en" | "C" | "POSIX") { return "en".into(); }
+        if root.join(&locale).join("LC_MESSAGES/cine.mo").is_file()
+            || root.join(base).join("LC_MESSAGES/cine.mo").is_file() {
+            return base.to_owned();
+        }
+    }
+    "en".into()
 }
 fn system_language() -> String {
     #[link(name = "kernel32")]
