@@ -211,9 +211,10 @@ impl Painter {
     unsafe fn font(&mut self, dpi: u32, size: i32, bold: bool) -> HFONT { unsafe {
         *self.fonts.entry((dpi, size, bold)).or_insert_with(|| {
             CreateFontW(-((size as i64 * dpi as i64 + 48) / 96) as i32, 0, 0, 0,
-                if bold { 600 } else { 400 }, 0, 0, 0, DEFAULT_CHARSET as u32,
+                400, 0, 0, 0, DEFAULT_CHARSET as u32,
                 OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr())
+                CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32,
+                wide(if bold { "Segoe UI Semibold" } else { "Segoe UI" }).as_ptr())
         })
     } }
 
