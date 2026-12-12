@@ -50,6 +50,15 @@ struct App {
     position: f64, duration: f64, volume: f64, dragging: bool, resume_after_seek: bool,
     fullscreen: bool, placement: WINDOWPLACEMENT, previous_style: u32,
     last_pointer: POINT, last_motion: Instant, overlay_visible: bool, last_report: Instant,
+    desired_pause: Option<bool>,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.font.is_null() { DeleteObject(self.font); }
+            if !self.brush.is_null() { DeleteObject(self.brush); }
+        }
+    }
 }
 impl App {
     fn new(args: Args) -> Self {
@@ -57,7 +66,7 @@ impl App {
             player: None, events: None, args, started: Instant::now(), closing: false, exit_code: 0, loaded: false, paused: false,
             position: 0.0, duration: 0.0, volume: 100.0, dragging: false, resume_after_seek: false,
             fullscreen: false, placement: unsafe { zeroed() }, previous_style: 0,
-            last_pointer: POINT { x: i32::MIN, y: i32::MIN }, last_motion: Instant::now(), overlay_visible: true, last_report: Instant::now() }
+            last_pointer: POINT { x: i32::MIN, y: i32::MIN }, last_motion: Instant::now(), overlay_visible: true, last_report: Instant::now(), desired_pause: None }
     }
     unsafe fn control(&mut self, class: &str, title: &str, id: usize, style: u32) -> Result<HWND, String> {
         let h = unsafe { CreateWindowExW(0, wide(class).as_ptr(), wide(title).as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
@@ -114,9 +123,11 @@ impl App {
     }
     fn command(&self, argv: &[&str]) { if !self.closing { if let Some(p) = &self.player { p.command(argv); } } }
     fn set(&self, name: &str, value: &str) { if !self.closing { if let Some(p) = &self.player { p.set(name, value); } } }
+    fn pause_to(&mut self, paused: bool) { self.desired_pause = Some(paused); self.set("pause", if paused { "yes" } else { "no" }); }
+    fn toggle_pause(&mut self) { self.pause_to(!self.desired_pause.unwrap_or(self.paused)); }
     fn open_files(&mut self, paths: Vec<String>) {
         for (i, path) in paths.iter().enumerate() { self.command(&["loadfile", path, if i == 0 { "replace" } else { "append" }]); }
-        if !paths.is_empty() { self.set("pause", "no"); self.last_motion = Instant::now(); }
+        if !paths.is_empty() { self.pause_to(false); self.last_motion = Instant::now(); }
     }
     unsafe fn layout(&self) {
         let mut r: RECT = unsafe { zeroed() }; unsafe { GetClientRect(self.hwnd, &mut r); }
@@ -171,7 +182,7 @@ impl App {
     }
     unsafe fn key(&mut self, key: usize) {
         match key as u16 {
-            VK_SPACE => self.command(&["cycle", "pause"]),
+            VK_SPACE => self.toggle_pause(),
             VK_LEFT => self.command(&["seek", "-5", "relative"]),
             VK_RIGHT => self.command(&["seek", "5", "relative"]),
             VK_UP => self.command(&["add", "volume", "5"]),
@@ -193,7 +204,7 @@ impl App {
                 Some(Ok(Event::Property { name, value })) => match name.as_str() {
                     "time-pos" => self.position = value.as_f64().unwrap_or(0.0),
                     "duration" => self.duration = value.as_f64().unwrap_or(0.0),
-                    "pause" => { self.paused = value.as_bool().unwrap_or(false); unsafe { SetWindowTextW(self.item(PLAY), wide(if self.paused { "Play" } else { "Pause" }).as_ptr()); } },
+                    "pause" => { self.paused = value.as_bool().unwrap_or(false); if self.desired_pause == Some(self.paused) { self.desired_pause = None; } unsafe { SetWindowTextW(self.item(PLAY), wide(if self.paused { "Play" } else { "Pause" }).as_ptr()); } },
                     "volume" => { self.volume = value.as_f64().unwrap_or(100.0); unsafe { SendMessageW(self.item(VOLUME), TBM_SETPOS, 1, self.volume as isize); } },
                     "media-title" => if let Some(s) = value.as_str() { unsafe { SetWindowTextW(self.hwnd, wide(&format!("{s} — Cine Native Experiment")).as_ptr()); } },
                     "hwdec-current" => { let s = value.as_str().unwrap_or("no"); log(&self.args.log, &format!("hwdec={s}")); unsafe { SetWindowTextW(self.item(STATUS), wide(&format!("Hardware decoding: {s}")).as_ptr()); } },
@@ -236,14 +247,14 @@ unsafe extern "system" fn control_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         let slider = h == app.item(SEEK) || h == app.item(VOLUME);
         if !slider || ![VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].contains(&(wp as u16)) { unsafe { PostMessageW(app.hwnd, WM_APP + 1, wp, 0); } return 0; }
     }
-    if h == app.item(SEEK) && msg == WM_LBUTTONDOWN { app.dragging = true; app.resume_after_seek = !app.paused; app.set("pause", "yes"); }
+    if h == app.item(SEEK) && msg == WM_LBUTTONDOWN { app.dragging = true; app.resume_after_seek = !app.desired_pause.unwrap_or(app.paused); app.pause_to(true); }
     drop(app);
     let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
     let Ok(mut app) = owner.try_borrow_mut() else { return result; };
     if h == app.item(SEEK) && (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && app.dragging {
         let value = unsafe { SendMessageW(h, TBM_GETPOS, 0, 0) } as f64;
         app.command(&["seek", &(value / SEEK_RANGE as f64 * app.duration).to_string(), "absolute+exact"]);
-        app.dragging = false; if app.resume_after_seek { app.set("pause", "no"); }
+        app.dragging = false; let restore = !app.resume_after_seek; app.pause_to(restore);
     }
     result
 }
@@ -259,6 +270,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // Win32 dispatches synchronously inside layout/control calls. Never
         // create an aliased &mut App or recursively mutate in-progress state.
         if msg == WM_CLOSE { unsafe { PostMessageW(h, WM_CLOSE, 0, 0); } return 0; }
+        if msg == WM_SIZE || msg == WM_MOVE { unsafe { PostMessageW(h, WM_APP + 2, 0, 0); } return 0; }
         if msg == WM_KEYDOWN { unsafe { PostMessageW(h, WM_APP + 1, wp, 0); } return 0; }
         return unsafe { DefWindowProcW(h, msg, wp, lp) };
     };
@@ -276,7 +288,8 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_TIMER if main && wp == TIMER => { unsafe { app.tick(); } 0 },
         WM_KEYDOWN => { unsafe { PostMessageW(app.hwnd, WM_APP + 1, wp, 0); } 0 },
         x if x == WM_APP + 1 => { unsafe { app.key(wp); } 0 },
-        WM_COMMAND => { match wp & 0xffff { OPEN => unsafe { app.dialog(); }, PLAY => app.command(&["cycle", "pause"]), FULL => unsafe { app.toggle_fullscreen(); }, _ => {} } 0 },
+        x if x == WM_APP + 2 => { if main && !app.host.is_null() { if unsafe { IsIconic(h) } != 0 { app.overlay_visible = false; unsafe { ShowWindow(app.overlay, SW_HIDE); } } else { app.overlay_visible = true; unsafe { app.layout(); ShowWindow(app.overlay, SW_SHOWNOACTIVATE); } } } 0 },
+        WM_COMMAND => { match wp & 0xffff { OPEN => unsafe { app.dialog(); }, PLAY => app.toggle_pause(), FULL => unsafe { app.toggle_fullscreen(); }, _ => {} } 0 },
         WM_HSCROLL => {
             let slider = lp as HWND;
             if slider == app.item(VOLUME) { app.set("volume", &unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) }.to_string()); }
@@ -288,7 +301,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             for i in 0..count { let len = unsafe { DragQueryFileW(drop, i, null_mut(), 0) }; let mut buf = vec![0; len as usize+1]; unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), len+1); } files.push(String::from_utf16_lossy(&buf[..len as usize])); }
             unsafe { DragFinish(drop); } app.open_files(files); 0
         },
-        _ => unsafe { DefWindowProcW(h, msg, wp, lp) },
+        _ => { drop(app); unsafe { DefWindowProcW(h, msg, wp, lp) } },
     }
 }
 
@@ -329,8 +342,6 @@ pub fn run() -> i32 {
             }
             if IsDialogMessageW(overlay, &msg) == 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
-        let state = app.borrow();
-        if !state.font.is_null() { DeleteObject(state.font); } if !state.brush.is_null() { DeleteObject(state.brush); }
     }
     let code = app.borrow().exit_code;
     code
