@@ -91,6 +91,8 @@ Source comparison against Python GTK found subtitle selection retaining hidden s
 
 The a0a163d 240-step synthetic harness found 1 move step and 237 resize steps late by more than 16.7 ms; resize took 5.162 seconds for the intended four-second schedule. This measures MoveWindow scheduling, not presented frame rate. Full layout was being repeated on every move, including hiding/showing every control. The next source correction moves the existing popup surfaces on WM_MOVE, avoids redundant control movement, and changes row visibility only when membership changes. Its effect requires a new built benchmark and playback/window regression.
 
+Built 761b72b passed 16 real subtitle/edition/chapter/URL checks against a generated two-edition Matroska and an external SRT. A separate localhost test passed direct HTTP playback, bundled yt-dlp HTML extraction, resolved stream identity and shutdown (five checks); this does not establish compatibility with every remote website. Built 6a106a8 reduced move CPU from 3.922 to 1.062 seconds with zero late steps. Resize improved from 5.162 to 4.238 seconds but still missed the intended schedule in 176 steps. The next small correction stops requesting synchronous host repaint inside its borrowed WM_SIZE layout; video surface dimensions still update immediately. It needs built acceptance.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.

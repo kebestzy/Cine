@@ -181,7 +181,7 @@ unsafe fn layout(&mut self){
     let mut p=POINT{x:0,y:0};unsafe{ClientToScreen(self.hwnd,&mut p);}
     if !self.modal_active{if let Some(scrim)=&mut self.scrim{unsafe{scrim.layout(p.x,p.y,w,h,px(46),panel_h);scrim.show(!idle&&self.overlay_visible&&IsIconic(self.hwnd)==0);}}}
     let popup_flags=SWP_NOACTIVATE|if self.modal_active{SWP_NOZORDER}else{0};
-    unsafe{MoveWindow(self.host,0,0,w,h,1);SetWindowPos(self.header,HWND_TOP,p.x,p.y,w,px(46),popup_flags);SetWindowPos(self.overlay,HWND_TOP,p.x,p.y+h-panel_h,w,panel_h,popup_flags);}
+    unsafe{MoveWindow(self.host,0,0,w,h,0);SetWindowPos(self.header,HWND_TOP,p.x,p.y,w,px(46),popup_flags);SetWindowPos(self.overlay,HWND_TOP,p.x,p.y+h-panel_h,w,panel_h,popup_flags);}
     // Mirror logical start/end positions, not the video pixels or numeric seek direction.
     let place=|id:usize,x:i32,y:i32,ww:i32,hh:i32|unsafe{let ww=ww.max(1);move_control(self.item(id),if self.rtl{w-x-ww}else{x},y,ww,hh.max(1));};
     place(OPEN,px(8),px(5),px(80),px(34));place(TITLE,px(96),px(12),(w-px(262)).max(1),px(26));
