@@ -16,6 +16,8 @@ const TIMES: usize = 106;
 const STATUS: usize = 107;
 const TEST: usize = 108;
 const SEEK_RANGE: usize = 10_000;
+// TBM_GETPOS equals WM_USER; windows-sys does not emit this SDK alias.
+const TBM_GETPOS: u32 = WM_USER;
 
 unsafe extern "C" { fn setlocale(category: i32, locale: *const i8) -> *mut i8; }
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
