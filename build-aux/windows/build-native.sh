@@ -294,6 +294,15 @@ while ($pending.Count) {
         $notices += Get-Item -LiteralPath $licenseFile
     }
     $noticeDirs = @(Get-ChildItem -LiteralPath $source -Directory | Where-Object { $_.Name -match '^licen[sc]es?$' })
+    if (-not $notices.Count -and $package.name -in @('winapi-x86_64-pc-windows-gnu', 'winapi-i686-pc-windows-gnu')) {
+        # These import-library crates omit LICENSE files from their published
+        # include list. The winapi source in the same graph owns their notices.
+        $winapi = @($data.packages | Where-Object name -CEQ 'winapi')
+        if ($winapi.Count -ne 1 -or $package.license -ne 'MIT/Apache-2.0') { throw 'Unexpected winapi import-library license metadata' }
+        $winapiSource = Split-Path -Parent $winapi[0].manifest_path
+        $notices = @(Get-ChildItem -LiteralPath $winapiSource -File | Where-Object { $_.Name -match '^LICENSE-(MIT|APACHE)$' })
+        if ($notices.Count -ne 2) { throw 'Missing winapi MIT/Apache notices' }
+    }
     if ($package.source -and -not $notices.Count -and -not $noticeDirs.Count) {
         throw "No license notices found for external crate $($package.name) $($package.version)"
     }

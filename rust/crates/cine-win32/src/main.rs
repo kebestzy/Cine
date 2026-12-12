@@ -11,6 +11,8 @@ mod dialogs;
 #[cfg(windows)]
 mod i18n;
 #[cfg(windows)]
+mod instance;
+#[cfg(windows)]
 mod preview;
 
 #[cfg(windows)]
