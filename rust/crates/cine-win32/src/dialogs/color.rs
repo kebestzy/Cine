@@ -182,7 +182,7 @@ impl Picker {
         let min_slider_w = px(80);
         let max_client_w = work.right - work.left - frame_w;
         let min_client_w = right.max(2 * margin + px(24) + 2 * gap + min_slider_w + percent_w);
-        let desired_w = client.right.max(2 * margin + label_bounds.right + 2 * gap + px(140) + percent_w);
+        let desired_w = client.right.max(min_client_w).max(2 * margin + label_bounds.right + 2 * gap + px(140) + percent_w);
         let width = desired_w.min(max_client_w);
         let label_w = label_bounds.right.min(width - 2 * margin - 2 * gap - min_slider_w - percent_w).max(1);
         label_bounds = RECT { left: 0, top: 0, right: label_w, bottom: 0 };

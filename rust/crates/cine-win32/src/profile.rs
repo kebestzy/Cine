@@ -93,6 +93,9 @@ impl Profile {
 
             ("save-position-on-quit".into(), yes_no(settings.boolean("save-video-position")).into()),
         ]);
+        if self.isolated {
+            options.push(("watch-later-directory".into(), self.directory.join("watch_later").to_string_lossy().into_owned()));
+        }
         options.extend(self.live_options("subtitle-bg", None));
         options.extend(memory_options());
         if let Some(directory) = &self.screenshots {
@@ -106,6 +109,9 @@ impl Profile {
     /// Load built-in bindings first so the user's input.conf can override them.
     pub fn initialize_player(&self, player: &cine_mpv::Player) {
         player.set("save-watch-history", "no");
+        if self.isolated {
+            player.set("watch-later-directory", &self.directory.join("watch_later").to_string_lossy());
+        }
         for (key, value) in memory_options() { player.set(&key, &value); }
         player.command(&["load-input-conf", &format!("memory://{}", include_str!("../../cine-app/src/input.conf"))]);
         player.command(&["load-input-conf", &self.input_path().to_string_lossy()]);
@@ -336,6 +342,7 @@ mod tests {
         assert_eq!(options["sub-shadow-offset"], "8");
         assert_eq!(options["sub-border-color"], "#aa112233");
         assert_eq!(PathBuf::from(&options["config-dir"]), first_dir.0);
+        assert_eq!(PathBuf::from(&options["watch-later-directory"]), first.directory.join("watch_later"));
         assert!(PathBuf::from(&options["screenshot-directory"]).starts_with(&first.directory));
         assert_eq!(PathBuf::from(&options["input-conf"]), first.input_path());
         let live: std::collections::HashMap<_, _> = first.live_options("subtitle-bg", None).into_iter().collect();

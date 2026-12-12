@@ -61,6 +61,12 @@ The next source revision also adds an opacity slider to the existing system RGB 
 
 Additional source follow-up adds dark owner-drawn HMENU item interiors for main/track/chapter/add/context menus, retaining native keyboard tracking, string-based accessibility, checked/disabled state and command dispatch after borrows are released. Window message routing recognizes registered menu item tokens before borrowing application state. Windows still supplies the outer menu frame/shadow. While a modal is active, feedback/hover/thumbnail popups are dismissed and layout does not raise overlays above it. LANGUAGE fallback direction now follows the first available catalog, including `zz:ar`. These changes await their own built acceptance.
 
+## Session and chooser follow-up
+
+Built `48a9774` passed thumbnail lifecycle, Save/New Window/restore/Clear, and immediate preference persistence. The close log confirms `save-position-on-quit=yes`, `write-watch-later-config`, and successful state saving before worker teardown. The test originally assumed that mpv's config directory also relocates its state directory; the shared-profile test now sets an explicit sandbox watch-later directory. Isolated native profiles additionally set and enforce their own watch-later directory so they cannot modify global mpv resume state.
+
+The system color chooser can report an original child extending beyond its initial client width. The opacity extension measured that minimum but failed to include it in the requested width, causing immediate cancellation. The corrected width includes the measured minimum before applying the work-area limit. This correction still needs built chooser acceptance.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.
