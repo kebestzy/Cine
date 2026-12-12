@@ -1,7 +1,7 @@
 //! Win32 file-open dispatch for the explicit shared Cine profile.
 //! Isolated development runs deliberately do not discover other instances.
 use std::{ffi::c_void, ptr::null_mut};
-use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+use windows_sys::{core::BOOL, Win32::{Foundation::*, UI::WindowsAndMessaging::*}};
 const TAG: usize = 0x4349_4e45;
 const PROPERTY: &str = "Cine.Native.Profile.OpenTarget";
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
@@ -29,7 +29,12 @@ pub unsafe fn forward(token:usize, paths:&[String])->bool {
     if paths.is_empty(){return false;}
     let mut search=Search{token,window:null_mut()};EnumWindows(Some(visit),&mut search as *mut Search as LPARAM);
     if search.window.is_null(){return false;}
-    let Ok(payload)=serde_json::to_vec(paths)else{return false;};
+    let paths:Vec<String>=paths.iter().map(|path| {
+        if cine_core::is_local_path(path)&&!path.to_ascii_lowercase().starts_with("file:")&&!std::path::Path::new(path).is_absolute(){
+            std::path::absolute(path).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(|_|path.clone())
+        }else{path.clone()}
+    }).collect();
+    let Ok(payload)=serde_json::to_vec(&paths)else{return false;};
     if payload.len()>1_048_576{return false;}
     let data=CopyData{tag:TAG,bytes:payload.len() as u32,data:payload.as_ptr().cast()};let mut reply=0usize;
     let sent=SendMessageTimeoutW(search.window,WM_COPYDATA,0,&data as *const CopyData as LPARAM,SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&mut reply);
