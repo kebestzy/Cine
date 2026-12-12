@@ -19,7 +19,15 @@ mkdir -p "$META"
 exec > >(tee "$META/build.log") 2>&1
 trap 'echo "FAILED at line $LINENO: $BASH_COMMAND" >&2' ERR
 rm -rf "$DIST"
-mkdir -p "$DIST/licenses"
+mkdir -p "$DIST/licenses" "$DIST/share/glib-2.0/schemas" "$DIST/share/locale"
+cp "$ROOT/data/io.github.diegopvlk.Cine.gschema.xml" "$DIST/share/glib-2.0/schemas/"
+glib-compile-schemas "$DIST/share/glib-2.0/schemas"
+python "$ROOT/build-aux/windows/native-assets.py" "$ROOT" "$DIST"
+for catalog in "$ROOT"/po/*.po; do
+    language=${catalog##*/}; language=${language%.po}
+    mkdir -p "$DIST/share/locale/$language/LC_MESSAGES"
+    msgfmt -o "$DIST/share/locale/$language/LC_MESSAGES/cine.mo" "$catalog"
+done
 
 for tool in cargo rustc gcc objdump pkg-config; do
     path=$(command -v "$tool")

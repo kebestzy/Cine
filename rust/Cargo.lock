@@ -135,6 +135,7 @@ dependencies = [
 name = "cine-core"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "chrono",
  "serde",
  "serde_json",
@@ -156,6 +157,8 @@ dependencies = [
  "async-channel",
  "cine-core",
  "cine-mpv",
+ "gio",
+ "glib",
  "serde_json",
  "windows-sys",
 ]

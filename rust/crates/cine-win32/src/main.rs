@@ -2,6 +2,16 @@
 
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod profile;
+#[cfg(windows)]
+mod paint;
+#[cfg(windows)]
+mod dialogs;
+#[cfg(windows)]
+mod i18n;
+#[cfg(windows)]
+mod preview;
 
 #[cfg(windows)]
 fn main() {

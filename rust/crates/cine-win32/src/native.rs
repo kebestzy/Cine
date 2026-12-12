@@ -1,348 +1,101 @@
 use async_channel::Receiver;
 use cine_mpv::{Event, Player};
-use std::{cell::RefCell, ffi::c_void, fs::OpenOptions, io::Write, mem::{size_of, zeroed}, path::PathBuf, ptr::{null, null_mut}, time::{Duration, Instant}};
-use windows_sys::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::*, Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
-};
-
-const TIMER: usize = 1;
-const OPEN: usize = 101;
-const PLAY: usize = 102;
-const SEEK: usize = 103;
-const VOLUME: usize = 104;
-const FULL: usize = 105;
-const TIMES: usize = 106;
-const STATUS: usize = 107;
-const TEST: usize = 108;
-const SEEK_RANGE: usize = 10_000;
-// TBM_GETPOS equals WM_USER; windows-sys does not emit this SDK alias.
-const TBM_GETPOS: u32 = WM_USER;
-
-unsafe extern "C" { fn setlocale(category: i32, locale: *const i8) -> *mut i8; }
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
-
-struct Args { media: Vec<String>, log: PathBuf, smoke: bool, exit_after: Option<u64> }
-fn args() -> Result<Args, String> {
-    let mut a = Args { media: Vec::new(), log: std::env::temp_dir().join("cine-native-experiment.log"), smoke: false, exit_after: None };
-    let mut it = std::env::args().skip(1);
-    while let Some(s) = it.next() {
-        match s.as_str() {
-            "--smoke-test" => a.smoke = true,
-            "--log" => a.log = PathBuf::from(it.next().ok_or("--log requires a path")?),
-            "--exit-after" => a.exit_after = Some(it.next().ok_or("--exit-after requires seconds")?.parse().map_err(|_| "invalid --exit-after")?),
-            _ if s.starts_with("--") => return Err(format!("Unknown option: {s}")),
-            _ => a.media.push(s),
-        }
-    }
-    Ok(a)
+use gio::prelude::*;
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, fs::OpenOptions, io::Write, mem::{size_of, zeroed}, path::PathBuf, ptr::{null, null_mut}, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::{LibraryLoader::GetModuleHandleW, Power::*}, UI::{Controls::*, Controls::Dialogs::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
+use crate::{dialogs::{self, Action, Kind, Snapshot}, i18n::tr, paint::{Painter, Surface}, profile::Profile};
+const TIMER:usize=1;
+const OPEN:usize=101; const PLAY:usize=102; const SEEK:usize=103; const VOLUME:usize=104; const FULL:usize=105; const TIMES:usize=106; const STATUS:usize=107;
+const PREV:usize=110;const NEXT:usize=111;const SUB:usize=112;const AUDIO:usize=113;const VIDEO:usize=114;const CHAPTER:usize=115;const SHUFFLE:usize=116;const AB:usize=117;const LOOP:usize=118;const PLAYLIST:usize=119;const OPTIONS:usize=120;const MENU:usize=121;const TITLE:usize=122;const MIN:usize=123;const MAX:usize=124;const CLOSE:usize=125;const HISTORY:usize=126;const FOLDER:usize=127;const URL:usize=128;const BRAND:usize=129;
+const STARTOPEN:usize=130;
+const SEEK_RANGE:usize=10_000;const TBM_GETPOS:u32=WM_USER;
+const M_OPEN:usize=1001;const M_FOLDER:usize=1002;const M_URL:usize=1003;const M_ADD:usize=1004;const M_ADDFOLDER:usize=1005;const M_ADDURL:usize=1006;const M_SUB:usize=1007;const M_AUDIO:usize=1008;const M_HISTORY:usize=1009;const M_NEW:usize=1010;const M_PREF:usize=1011;const M_KEYS:usize=1012;const M_ABOUT:usize=1013;const M_CLEAR:usize=1014;const M_SAVE:usize=1015;const M_SAVECLOSE:usize=1016;const M_MUTE:usize=1017;
+unsafe extern "C"{fn setlocale(category:i32,locale:*const i8)->*mut i8;}
+fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
+struct Args{media:Vec<String>,log:PathBuf,smoke:bool,exit_after:Option<u64>,profile:Option<PathBuf>,isolated:bool}
+fn args()->Result<Args,String>{let mut a=Args{media:Vec::new(),log:std::env::temp_dir().join("cine-native-experiment.log"),smoke:false,exit_after:None,profile:None,isolated:true};let mut it=std::env::args().skip(1);while let Some(s)=it.next(){match s.as_str(){"--smoke-test"=>a.smoke=true,"--log"=>a.log=PathBuf::from(it.next().ok_or("--log requires a path")?),"--profile"=>a.profile=Some(PathBuf::from(it.next().ok_or("--profile requires a path")?)),"--use-cine-profile"=>a.isolated=false,"--new-window"|"-n"=>{},"--exit-after"=>a.exit_after=Some(it.next().ok_or("--exit-after requires seconds")?.parse().map_err(|_|"invalid --exit-after")?),_ if s.starts_with("--")=>return Err(format!("Unknown option: {s}")),_=>a.media.push(s)}}Ok(a)}
+fn log(path:&PathBuf,s:&str){if let Some(p)=path.parent(){let _=std::fs::create_dir_all(p);}if let Ok(mut f)=OpenOptions::new().create(true).append(true).open(path){let _=writeln!(f,"{s}");}}
+struct App{owner:*const RefCell<App>,hwnd:HWND,host:HWND,overlay:HWND,header:HWND,controls:Vec<(usize,HWND)>,font:HFONT,brush:HBRUSH,painter:Option<Painter>,profile:Option<Profile>,player:Option<Player>,events:Option<Receiver<Event>>,args:Args,properties:HashMap<String,Value>,started:Instant,closing:bool,worker_closed:bool,exit_code:i32,loaded:bool,paused:bool,position:f64,duration:f64,volume:f64,dragging:bool,resume_after_seek:bool,fullscreen:bool,placement:WINDOWPLACEMENT,previous_style:u32,last_pointer:POINT,last_motion:Instant,overlay_visible:bool,last_report:Instant,desired_pause:Option<bool>,menu_open:bool,history_due:Option<Instant>,history_writes:Vec<Receiver<Result<(),String>>>,space_down:Option<Instant>,space_speed:Option<f64>,click_due:Option<Instant>,toast:Option<(String,Instant)>,last_inhibit:Instant,preview:Option<crate::preview::Preview>,pending_dialog:Option<Kind>}
+impl Drop for App{fn drop(&mut self){unsafe{SetThreadExecutionState(ES_CONTINUOUS);if !self.font.is_null(){DeleteObject(self.font);}if !self.brush.is_null(){DeleteObject(self.brush);}}}}
+impl App{
+fn new(args:Args)->Self{Self{owner:null(),hwnd:null_mut(),host:null_mut(),overlay:null_mut(),header:null_mut(),controls:Vec::new(),font:null_mut(),brush:null_mut(),painter:None,profile:None,player:None,events:None,args,properties:HashMap::new(),started:Instant::now(),closing:false,worker_closed:false,exit_code:0,loaded:false,paused:false,position:0.,duration:0.,volume:100.,dragging:false,resume_after_seek:false,fullscreen:false,placement:unsafe{zeroed()},previous_style:0,last_pointer:POINT{x:i32::MIN,y:i32::MIN},last_motion:Instant::now(),overlay_visible:true,last_report:Instant::now(),desired_pause:None,menu_open:false,history_due:None,history_writes:Vec::new(),space_down:None,space_speed:None,click_due:None,toast:None,last_inhibit:Instant::now(),preview:None,pending_dialog:None}}
+fn value(&self,key:&str)->Value{self.properties.get(key).cloned().unwrap_or_default()}
+fn boolean(&self,key:&str)->bool{self.profile.as_ref().is_some_and(|p|p.settings.boolean(key))}
+fn item(&self,id:usize)->HWND{self.controls.iter().find(|(n,_)|*n==id).map(|(_,h)|*h).unwrap_or(null_mut())}
+unsafe fn control(&mut self,parent:HWND,class:&str,title:&str,id:usize,style:u32)->Result<HWND,String>{let h=unsafe{CreateWindowExW(0,wide(class).as_ptr(),wide(&tr(title)).as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,0,0,10,10,parent,id as HMENU,GetModuleHandleW(null()),null())};if h.is_null(){return Err(format!("Cannot create control {id}"));}unsafe{SendMessageW(h,WM_SETFONT,self.font as usize,1);SetWindowSubclass(h,Some(control_proc),1,self.owner as usize);}self.controls.push((id,h));Ok(h)}
+unsafe fn initialize(&mut self)->Result<(),String>{
+let root=std::env::current_exe().map_err(|e|e.to_string())?.parent().unwrap().to_path_buf();std::env::set_var("GSETTINGS_SCHEMA_DIR",root.join("share/glib-2.0/schemas"));crate::i18n::initialize(&root.join("share/locale"));
+// DLLs and yt-dlp are resolved from this portable directory, then Windows.
+let old=std::env::var_os("PATH").unwrap_or_default();let mut paths=vec![root.clone()];paths.extend(std::env::split_paths(&old));if let Ok(path)=std::env::join_paths(paths){std::env::set_var("PATH",path);}
+self.profile=Some(Profile::open(self.args.profile.clone(),self.args.isolated)?);
+self.painter=Some(unsafe{Painter::new(&root.join("share/cine/icons"))}?);
+self.brush=unsafe{CreateSolidBrush(0x00060505)};self.font=unsafe{CreateFontW(-16,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr())};
+self.host=unsafe{CreateWindowExW(0,wide("STATIC").as_ptr(),null(),WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,0,0,800,600,self.hwnd,null_mut(),GetModuleHandleW(null()),null())};if self.host.is_null(){return Err("Cannot create video host".into());}
+unsafe{SetWindowSubclass(self.host,Some(control_proc),1,self.owner as usize);}
+for top in [true,false]{let h=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED,wide("CineNativeControls").as_ptr(),null(),WS_POPUP|WS_CLIPCHILDREN,0,0,800,100,self.hwnd,null_mut(),GetModuleHandleW(null()),self.owner.cast())};if h.is_null(){return Err("Cannot create Cine overlay".into());}unsafe{SetLayeredWindowAttributes(h,0,244,LWA_ALPHA);}if top{self.header=h;}else{self.overlay=h;}}
+unsafe{
+for(id,label)in[(OPEN,"Open"),(MENU,"Main Menu"),(MIN,"Minimize"),(MAX,"Maximize"),(CLOSE,"Close")]{self.control(self.header,"BUTTON",label,id,BS_OWNERDRAW as u32)?;}
+self.control(self.header,"STATIC","Cine",TITLE,SS_CENTER as u32)?;
+for(id,label)in[(PREV,"Previous"),(PLAY,"Play/Pause"),(NEXT,"Next"),(VOLUME,"Volume"),(SUB,"Subtitles"),(AUDIO,"Audio"),(VIDEO,"Video"),(CHAPTER,"Chapters"),(SHUFFLE,"Shuffle"),(AB,"A–B Loop"),(LOOP,"Repeat"),(PLAYLIST,"Playlist"),(OPTIONS,"Options"),(FULL,"Fullscreen")]{self.control(self.overlay,"BUTTON",label,id,BS_OWNERDRAW as u32)?;}
+self.control(self.overlay,"msctls_trackbar32","Seek",SEEK,TBS_HORZ|TBS_NOTICKS)?;self.control(self.overlay,"BUTTON","0:00 / 0:00",TIMES,BS_OWNERDRAW as u32)?;
+for(id,label)in[(HISTORY,"Watch History"),(STARTOPEN,"Open…"),(FOLDER,"Open Folder"),(URL,"Open URL"),(BRAND,"Cine")]{self.control(self.hwnd,"BUTTON",label,id,BS_OWNERDRAW as u32)?;}
+self.control(self.hwnd,"STATIC","Drag and drop files here",STATUS,SS_CENTER as u32)?;
+SendMessageW(self.item(SEEK),TBM_SETRANGEMAX,0,SEEK_RANGE as isize);DragAcceptFiles(self.hwnd,1);self.layout();
+if setlocale(4,b"C\0".as_ptr().cast()).is_null(){return Err("Cannot set C numeric locale".into());}}
+let mut options=self.profile.as_ref().unwrap().initial_options();options.push(("log-file".into(),self.args.log.with_extension("mpv.log").to_string_lossy().into_owned()));
+let(player,events)=unsafe{Player::new_native_window(options,self.host as isize)}?;self.profile.as_ref().unwrap().initialize_player(&player);self.player=Some(player);self.events=Some(events);
+if self.args.media.is_empty()&&self.boolean("save-session")&&!self.args.smoke{if let Ok(paths)=self.profile.as_ref().unwrap().restore_session(){self.open_files(paths,false);}}else{self.open_files(self.args.media.clone(),false);}
+unsafe{SetTimer(self.hwnd,TIMER,50,None);ShowWindow(self.header,SW_SHOWNOACTIVATE);}
+log(&self.args.log,"native ready: Cine UI + Win32 D3D11; profile initialized");Ok(())}
+fn command(&self,argv:&[&str]){if !self.closing{if let Some(p)=&self.player{p.command(argv);}}}
+fn set(&self,name:&str,value:&str){if !self.closing{if let Some(p)=&self.player{p.set(name,value);}}}
+fn pause_to(&mut self,paused:bool){self.desired_pause=Some(paused);self.set("pause",if paused{"yes"}else{"no"});}
+fn toggle_pause(&mut self){self.pause_to(!self.desired_pause.unwrap_or(self.paused));}
+fn open_files(&mut self,paths:Vec<String>,append:bool){for(i,path)in paths.iter().enumerate(){self.command(&["loadfile",path,if append||i>0{"append-play"}else{"replace"}]);}self.last_motion=Instant::now();}
+fn notify(&mut self,text:&str){log(&self.args.log,text);self.toast=Some((text.into(),Instant::now()));unsafe{SetWindowTextW(self.item(STATUS),wide(text).as_ptr());InvalidateRect(self.overlay,null(),0);}}
+unsafe fn layout(&self){let mut r:RECT=unsafe{zeroed()};unsafe{GetClientRect(self.hwnd,&mut r);}let w=r.right.max(1);let h=r.bottom.max(1);let dpi=unsafe{GetDpiForWindow(self.hwnd)}.max(96)as i32;let px=|n:i32|n*dpi/96;let logical=w*96/dpi;
+let mut row=vec![PREV,PLAY,NEXT,VOLUME,SUB,AUDIO];if self.value("track-list").as_array().is_some_and(|a|a.iter().filter(|t|t["type"]=="video"&&t["albumart"]!=true).count()>1){row.push(VIDEO);}if self.value("chapter-list").as_array().is_some_and(|a|!a.is_empty()){row.push(CHAPTER);}let left_count=row.len();if self.value("playlist-count").as_i64().unwrap_or(0)>1{row.push(SHUFFLE);}row.extend([AB,LOOP,PLAYLIST,OPTIONS,FULL]);let columns=((logical-26)/36).max(1)as usize;let rows=(row.len()+columns-1)/columns;let panel_h=px(44+rows as i32*37);let mut p=POINT{x:0,y:0};unsafe{ClientToScreen(self.hwnd,&mut p);MoveWindow(self.host,0,0,w,h,1);SetWindowPos(self.header,HWND_TOP,p.x,p.y,w,px(46),SWP_NOACTIVATE);SetWindowPos(self.overlay,HWND_TOP,p.x,p.y+h-panel_h,w,panel_h,SWP_NOACTIVATE);}
+let place=|id:usize,x:i32,y:i32,ww:i32,hh:i32|unsafe{MoveWindow(self.item(id),x,y,ww.max(1),hh,1);};place(OPEN,px(8),px(5),px(80),px(34));place(TITLE,px(100),px(15),w-px(300),px(24));for(i,id)in[MENU,MIN,MAX,CLOSE].iter().enumerate(){place(*id,w-px(152-i as i32*36),px(5),px(32),px(32));}
+for id in [PREV,PLAY,NEXT,VOLUME,SUB,AUDIO,VIDEO,CHAPTER,SHUFFLE,AB,LOOP,PLAYLIST,OPTIONS,FULL]{unsafe{ShowWindow(self.item(id),SW_HIDE);}}
+for(i,id)in row.iter().enumerate(){let line=if rows==1{0}else{rows-1-i/columns};let col=i%columns;let n=(row.len()-i/columns*columns).min(columns);let x=if rows==1&&logical>566{if i<left_count{px(13+i as i32*36)}else{w-px(13+(row.len()-i)as i32*36)}}else{px(13)+(w-px(26)-px(32))*col as i32/(n.saturating_sub(1).max(1))as i32};place(*id,x,px(3+line as i32*37),px(32),px(32));unsafe{ShowWindow(self.item(*id),SW_SHOW);}}
+place(SEEK,px(6),panel_h-px(38),w-px(170),px(32));place(TIMES,w-px(159),panel_h-px(37),px(145),px(30));
+let idle=!self.loaded||self.value("idle-active")==true;for id in [HISTORY,STARTOPEN,FOLDER,URL,BRAND,STATUS]{unsafe{ShowWindow(self.item(id),if idle{SW_SHOW}else{SW_HIDE});}}unsafe{ShowWindow(self.host,if idle{SW_HIDE}else{SW_SHOW});ShowWindow(self.item(OPEN),if idle{SW_HIDE}else{SW_SHOW});ShowWindow(self.item(TITLE),if idle{SW_HIDE}else{SW_SHOW});ShowWindow(self.overlay,if idle{SW_HIDE}else if self.overlay_visible{SW_SHOWNOACTIVATE}else{SW_HIDE});}
+let middle=w/2;let top=(h/2-px(140)).max(px(50));place(BRAND,middle-px(80),top,px(160),px(120));place(STATUS,middle-px(150),top+px(122),px(300),px(26));place(STARTOPEN,middle-px(112),top+px(166),px(172),px(44));place(HISTORY,middle+px(68),top+px(166),px(44),px(44));place(FOLDER,middle-px(105),top+px(224),px(210),px(42));place(URL,middle-px(105),top+px(278),px(210),px(42));unsafe{InvalidateRect(self.hwnd,null(),0);InvalidateRect(self.header,null(),0);InvalidateRect(self.overlay,null(),0);}}
+unsafe fn file_dialog(&mut self,mode:usize){if mode==M_FOLDER||mode==M_ADDFOLDER{let mut buffer=[0u16;260];let mut bi:BROWSEINFOW=unsafe{zeroed()};bi.hwndOwner=self.hwnd;bi.pszDisplayName=buffer.as_mut_ptr();bi.lpszTitle=wide("Open Folder").as_ptr();bi.ulFlags=BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE;let title=wide(&tr("Open Folder"));bi.lpszTitle=title.as_ptr();let pidl=unsafe{SHBrowseForFolderW(&bi)};if !pidl.is_null(){let mut path=vec![0u16;32768];if unsafe{SHGetPathFromIDListEx(pidl,path.as_mut_ptr(),path.len()as u32,0)}!=0{let end=path.iter().position(|&n|n==0).unwrap_or(0);self.open_files(vec![String::from_utf16_lossy(&path[..end])],mode==M_ADDFOLDER);}unsafe{CoTaskMemFree(pidl.cast());}}return;}
+let mut buffer=vec![0u16;65536];let mut ofn:OPENFILENAMEW=unsafe{zeroed()};let filter:Vec<u16>="Media files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.mp3;*.flac;*.m3u;*.m3u8;*.srt;*.ass;*.ssa;*.vtt\0All files\0*.*\0\0".encode_utf16().collect();ofn.lStructSize=size_of::<OPENFILENAMEW>()as u32;ofn.hwndOwner=self.hwnd;ofn.lpstrFilter=filter.as_ptr();ofn.lpstrFile=buffer.as_mut_ptr();ofn.nMaxFile=buffer.len()as u32;ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_ALLOWMULTISELECT;if unsafe{GetOpenFileNameW(&mut ofn)}!=0{let mut strings=Vec::new();let mut start=0;for i in 0..buffer.len(){if buffer[i]==0{if i==start{break;}strings.push(String::from_utf16_lossy(&buffer[start..i]));start=i+1;}}let paths=if strings.len()>1{strings[1..].iter().map(|p|PathBuf::from(&strings[0]).join(p).to_string_lossy().into_owned()).collect()}else{strings};if mode==M_SUB||mode==M_AUDIO{for p in paths{self.command(&[if mode==M_SUB{"sub-add"}else{"audio-add"},&p,"select"]);}}else{self.open_files(paths,mode==M_ADD);}}self.last_motion=Instant::now();}
+unsafe fn show(&mut self,kind:Kind){self.pending_dialog=Some(kind);unsafe{PostMessageW(self.hwnd,WM_APP+3,0,0);}}
+fn apply_action(&mut self,action:Action){match action{Action::Command(args)=>self.command(&args.iter().map(String::as_str).collect::<Vec<_>>()),Action::Set(k,v)=>self.set(&k,&v),Action::Setting(k,v)=>{if let Some(p)=&self.profile{let s=&p.settings;match v{Value::Bool(b)=>{let _=s.set_boolean(&k,b);},Value::Number(n)=>{if s.value(&k).type_().as_str()=="d"{let _=s.set_double(&k,n.as_f64().unwrap_or(0.));}else{let _=s.set_int(&k,n.as_i64().unwrap_or(0)as i32);}},Value::String(v)=>{let _=s.set_string(&k,&v);},_=>{}}}},Action::Open(paths,append)=>self.open_files(paths,append),Action::SavePlaylist(path)=>{let entries:Vec<cine_core::PlaylistEntry>=self.value("playlist").as_array().into_iter().flatten().filter_map(|v|serde_json::from_value(v.clone()).ok()).collect();if let Err(e)=std::fs::write(path,cine_core::export_m3u(&entries)){self.notify(&e.to_string());}},Action::RemoveHistory(path,time)=>{if let Some(p)=&self.profile{self.history_writes.push(cine_core::history_store::remove(p.history_path(),path,time));}},Action::ClearHistory=>{if let Some(p)=&self.profile{self.history_writes.push(cine_core::history_store::clear(p.history_path()));}},Action::OpenLocation(path)=>unsafe{self.location(&path);}}}
+unsafe fn location(&self,path:&str){let arg=format!("/select,\"{path}\"");unsafe{ShellExecuteW(self.hwnd,wide("open").as_ptr(),wide("explorer.exe").as_ptr(),wide(&arg).as_ptr(),null(),SW_SHOWNORMAL);}}
+unsafe fn popup(&mut self,items:&[(usize,String)],at:HWND){let menu=unsafe{CreatePopupMenu()};for(id,text)in items{unsafe{AppendMenuW(menu,if *id==0{MF_SEPARATOR}else{MF_STRING},*id,wide(&tr(text)).as_ptr());}}let mut r:RECT=unsafe{zeroed()};unsafe{GetWindowRect(at,&mut r);}self.menu_open=true;let id=unsafe{TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,r.left,r.top,0,self.hwnd,null())}as usize;self.menu_open=false;unsafe{DestroyMenu(menu);}if id!=0{unsafe{self.action(id);}}self.last_motion=Instant::now();}
+unsafe fn track_menu(&mut self,kind:&str,base:usize,at:HWND){let mut items=Vec::new();if kind=="sub"{items.push((M_SUB,"Add Subtitle Track".into()));}if kind=="audio"{items.push((M_AUDIO,"Add Audio Track".into()));}items.push((base,"None".into()));for t in self.value("track-list").as_array().into_iter().flatten(){if t["type"].as_str()==Some(kind){let id=t["id"].as_u64().unwrap_or(0)as usize;let title=t["title"].as_str().or_else(||t["lang"].as_str()).map(str::to_owned).unwrap_or_else(||format!("{} {id}",tr(kind)));items.push((base+id+1,title));}}unsafe{self.popup(&items,at);}}
+unsafe fn action(&mut self,id:usize){match id{STARTOPEN=>unsafe{self.file_dialog(M_OPEN);},OPEN=>unsafe{self.popup(&[(M_OPEN,"Open Files".into()),(M_FOLDER,"Open Folder".into()),(M_URL,"Open URL".into()),(0,String::new()),(M_ADD,"Add Files".into()),(M_ADDFOLDER,"Add Folder".into()),(M_ADDURL,"Add URL".into()),(0,String::new()),(M_SUB,"Add Subtitle Track".into()),(M_AUDIO,"Add Audio Track".into()),(M_HISTORY,"Watch History".into())],self.item(OPEN));},MENU=>unsafe{self.popup(&[(M_NEW,"New Window".into()),(M_PREF,"Preferences".into()),(M_KEYS,"Keyboard Shortcuts".into()),(M_ABOUT,"About Cine".into()),(0,String::new()),(M_CLEAR,"Clear Session and Stop".into()),(0,String::new()),(M_SAVE,"Save Session".into()),(M_SAVECLOSE,"Save Session and Close".into())],self.item(MENU));},PLAY=>self.toggle_pause(),PREV=>self.command(&["playlist-prev","weak"]),NEXT=>self.command(&["playlist-next","weak"]),FULL=>unsafe{self.toggle_fullscreen();},MIN=>unsafe{ShowWindow(self.hwnd,SW_MINIMIZE);},MAX=>unsafe{ShowWindow(self.hwnd,if IsZoomed(self.hwnd)!=0{SW_RESTORE}else{SW_MAXIMIZE});},CLOSE=>self.begin_close(),M_OPEN|M_ADD|M_FOLDER|M_ADDFOLDER|M_SUB|M_AUDIO=>unsafe{self.file_dialog(id);},FOLDER=>unsafe{self.file_dialog(M_FOLDER);},URL|M_URL=>unsafe{self.show(Kind::Url{append:false});},M_ADDURL=>unsafe{self.show(Kind::Url{append:true});},HISTORY|M_HISTORY=>unsafe{self.show(Kind::History);},PLAYLIST=>unsafe{self.show(Kind::Playlist);},OPTIONS=>unsafe{self.show(Kind::Options);},M_PREF=>unsafe{self.show(Kind::Preferences);},M_KEYS=>unsafe{self.show(Kind::Shortcuts);},M_ABOUT|BRAND=>unsafe{self.show(Kind::About);},M_NEW=>{if let Ok(exe)=std::env::current_exe(){let mut cmd=std::process::Command::new(exe);if !self.args.isolated{cmd.arg("--use-cine-profile");}let _=cmd.spawn();}},M_CLEAR=>{if let Some(p)=&self.profile{if let Err(e)=p.clear_session(){self.notify(&e);return;}}self.command(&["stop"]);},M_SAVE|M_SAVECLOSE=>{if self.save_session(){if id==M_SAVECLOSE{self.begin_close();}else{self.notify(&tr("Session Saved"));}}},VOLUME=>unsafe{self.popup(&[(M_MUTE,"Mute/Unmute".into()),(11000,"0%".into()),(11025,"25%".into()),(11050,"50%".into()),(11075,"75%".into()),(11100,"100%".into()),(11130,"130%".into())],self.item(VOLUME));},M_MUTE=>self.command(&["cycle","mute"]),SUB=>unsafe{self.track_menu("sub",2000,self.item(SUB));},AUDIO=>unsafe{self.track_menu("audio",3000,self.item(AUDIO));},VIDEO=>unsafe{self.track_menu("video",4000,self.item(VIDEO));},CHAPTER=>{let items:Vec<_>=self.value("chapter-list").as_array().into_iter().flatten().enumerate().map(|(i,c)|(5000+i,c["title"].as_str().map(str::to_owned).unwrap_or_else(||format!("{} {}",tr("Chapter"),i+1)))).collect();unsafe{self.popup(&items,self.item(CHAPTER));}},SHUFFLE=>{let shuffled=self.value("cine-shuffled")==true;self.command(&[if shuffled{"playlist-unshuffle"}else{"playlist-shuffle"}]);self.properties.insert("cine-shuffled".into(),json!(!shuffled));},AB=>self.command(&["ab-loop"]),LOOP=>{if let Some(p)=&self.profile{let next=match p.settings.string("loop-state").as_str(){"off"=>"playlist","playlist"=>"file",_=>"off"};let _=p.settings.set_string("loop-state",next);if let Some(player)=&self.player{p.apply_setting(player,"loop-state",None);}}},TIMES=>{if let Some(p)=&self.profile{let _=p.settings.set_boolean("show-remaining",!p.settings.boolean("show-remaining"));}},2000..=2999=>{let value=if id==2000{"no".into()}else{(id-2001).to_string()};self.set("sid",&value);},3000..=3999=>{let value=if id==3000{"no".into()}else{(id-3001).to_string()};self.set("aid",&value);},4000..=4999=>{let value=if id==4000{"no".into()}else{(id-4001).to_string()};self.set("vid",&value);},5000..=5999=>self.set("chapter",&(id-5000).to_string()),11000..=11150=>self.set("volume",&(id-11000).to_string()),_=>{}}unsafe{InvalidateRect(self.overlay,null(),0);}}
+fn save_session(&mut self)->bool{if let Some(p)=&self.profile{if let Err(e)=p.save_session(&self.value("playlist")){self.notify(&e);return false;}}self.command(&["write-watch-later-config"]);true}
+unsafe fn toggle_fullscreen(&mut self){if !self.fullscreen{self.previous_style=unsafe{GetWindowLongPtrW(self.hwnd,GWL_STYLE)}as u32;self.placement.length=size_of::<WINDOWPLACEMENT>()as u32;unsafe{GetWindowPlacement(self.hwnd,&mut self.placement);}let mut info:MONITORINFO=unsafe{zeroed()};info.cbSize=size_of::<MONITORINFO>()as u32;if unsafe{GetMonitorInfoW(MonitorFromWindow(self.hwnd,MONITOR_DEFAULTTONEAREST),&mut info)}!=0{unsafe{SetWindowLongPtrW(self.hwnd,GWL_STYLE,(self.previous_style&!WS_OVERLAPPEDWINDOW)as isize);SetWindowPos(self.hwnd,null_mut(),info.rcMonitor.left,info.rcMonitor.top,info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top,SWP_FRAMECHANGED|SWP_NOZORDER|SWP_NOACTIVATE);}self.fullscreen=true;}}else{unsafe{SetWindowLongPtrW(self.hwnd,GWL_STYLE,self.previous_style as isize);SetWindowPlacement(self.hwnd,&self.placement);SetWindowPos(self.hwnd,null_mut(),0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);}self.fullscreen=false;}self.last_motion=Instant::now();unsafe{self.layout();}}
+unsafe fn key(&mut self,key:usize,down:bool,repeat:bool){let ctrl=unsafe{GetKeyState(VK_CONTROL as i32)}<0;let shift=unsafe{GetKeyState(VK_SHIFT as i32)}<0;let alt=unsafe{GetKeyState(VK_MENU as i32)}<0;if key as u16==VK_SPACE{if down{if !repeat&&self.space_down.is_none(){self.space_down=Some(Instant::now());}}else{self.release_space(true);}return;}if !down{return;}let action=if ctrl{match key as u16{0x4f=>Some(if shift{M_ADD}else{M_OPEN}),0x46=>Some(if shift{M_ADDFOLDER}else{M_FOLDER}),0x55=>Some(if shift{M_ADDURL}else{M_URL}),0x50=>Some(PLAYLIST),0x48=>Some(HISTORY),0x4e=>Some(M_NEW),0xbc=>Some(M_PREF),0x57|0x51=>Some(CLOSE),_=>None}}else{None};if let Some(id)=action{unsafe{self.action(id);}return;}match key as u16{VK_F11=>unsafe{self.toggle_fullscreen();},VK_ESCAPE if self.fullscreen=>unsafe{self.toggle_fullscreen();},_=>{let name=match key as u16{VK_LEFT=>"LEFT".into(),VK_RIGHT=>"RIGHT".into(),VK_UP=>"UP".into(),VK_DOWN=>"DOWN".into(),VK_BACK=>"BS".into(),VK_DELETE=>"DEL".into(),VK_RETURN=>"ENTER".into(),0x41..=0x5a=>{let ch=char::from_u32(key as u32).unwrap();if shift{ch.to_string()}else{ch.to_ascii_lowercase().to_string()}},0x30..=0x39=>char::from_u32(key as u32).unwrap().to_string(),0xbe=>".".into(),0xbc=>",".into(),0xbd=>"-".into(),0xbb=>if shift{"+"}else{"="}.into(),_=>return};let prefix=format!("{}{}{}",if ctrl{"Ctrl+"}else{""},if alt{"Alt+"}else{""},if shift&&name.len()>1{"Shift+"}else{""});self.command(&["keypress",&format!("{prefix}{name}")]);}}self.last_motion=Instant::now();}
+fn release_space(&mut self,tap:bool){if let Some(speed)=self.space_speed.take(){self.set("speed",&speed.to_string());}else if tap&&self.space_down.is_some(){self.toggle_pause();}self.space_down=None;}
+fn begin_close(&mut self){if self.closing{return;}self.release_space(false);self.history_due=None;if self.boolean("save-session"){self.save_session();}if self.boolean("save-video-position"){self.command(&["write-watch-later-config"]);}if let Some(p)=&self.profile{let _=p.settings.set_boolean("is-maximized",unsafe{IsZoomed(self.hwnd)}!=0);}if let Some(preview)=&mut self.preview{preview.close();}self.closing=true;log(&self.args.log,"shutdown requested");if let Some(p)=&self.player{p.shutdown();}}
+unsafe fn tick(&mut self){for _ in 0..256{let event=self.events.as_ref().map(|r|r.try_recv());match event{Some(Ok(Event::Property{name,value}))=>{match name.as_str(){"time-pos"=>self.position=value.as_f64().unwrap_or(0.),"duration"=>self.duration=value.as_f64().unwrap_or(0.),"pause"=>{self.paused=value.as_bool().unwrap_or(false);if self.desired_pause==Some(self.paused){self.desired_pause=None;}},"volume"=>{self.volume=value.as_f64().unwrap_or(100.);if let Some(p)=&self.profile{let _=p.settings.set_int("volume",self.volume as i32);}},"media-title"=>{if let Some(s)=value.as_str(){unsafe{SetWindowTextW(self.hwnd,wide(&format!("{s} — Cine")).as_ptr());SetWindowTextW(self.item(TITLE),wide(s).as_ptr());}}},"hwdec-current"=>log(&self.args.log,&format!("hwdec={}",value.as_str().unwrap_or("no"))),_=>{}}let layout=matches!(name.as_str(),"idle-active"|"track-list"|"playlist-count"|"chapter-list");self.properties.insert(name,value);dialogs::update(&self.properties);if layout{unsafe{self.layout();}}},Some(Ok(Event::FileLoaded))=>{self.loaded=true;self.history_due=Some(Instant::now()+Duration::from_millis(100));if let Some(p)=&mut self.preview{p.hide();}log(&self.args.log,"file loaded");unsafe{self.layout();}},Some(Ok(Event::Error(e)))=>{if self.args.smoke{self.exit_code=1;}self.notify(&format!("ERROR {e}"));},Some(Ok(Event::Log(s)))=>log(&self.args.log,&s),Some(Ok(Event::Shutdown))=>self.begin_close(),Some(Err(async_channel::TryRecvError::Closed))=>{self.player.take();self.events.take();self.worker_closed=true;break;},_=>break}}
+self.history_writes.retain(|r|match r.try_recv(){Ok(Err(e))=>{log(&self.args.log,&e);false},Ok(Ok(()))|Err(async_channel::TryRecvError::Closed)=>false,Err(_)=>true});if let Some(preview)=&mut self.preview{preview.tick();}
+if self.closing{if self.worker_closed&&self.history_writes.is_empty()&&self.preview.as_ref().is_none_or(|p|p.is_closed()){if self.args.smoke{log(&self.args.log,"native smoke complete");}log(&self.args.log,"native shutdown complete");unsafe{DestroyWindow(self.overlay);DestroyWindow(self.header);DestroyWindow(self.hwnd);PostQuitMessage(self.exit_code);}}return;}
+if self.history_due.is_some_and(|due|Instant::now()>=due){self.history_due=None;let path=self.value("path");if let(Some(p),Some(path))=(&self.profile,path.as_str().filter(|p|!p.is_empty())){let time=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.);self.history_writes.push(p.append_history(json!({"path":path,"time":time,"title":self.value("media-title")})));}}
+if self.space_down.is_some_and(|t|t.elapsed()>=Duration::from_millis(500))&&self.space_speed.is_none(){let speed=self.value("speed").as_f64().unwrap_or(1.);self.space_speed=Some(speed);self.set("speed",&(speed*2.).to_string());}
+if self.click_due.is_some_and(|t|Instant::now()>=t){self.click_due=None;self.toggle_pause();}
+if(self.args.smoke&&self.started.elapsed()>=Duration::from_secs(2))||self.args.exit_after.is_some_and(|s|self.started.elapsed().as_secs()>=s){self.begin_close();return;}
+if self.last_inhibit.elapsed()>=Duration::from_secs(1){unsafe{SetThreadExecutionState(if self.loaded&&!self.paused&&self.value("eof-reached")!=true{ES_CONTINUOUS|ES_DISPLAY_REQUIRED|ES_SYSTEM_REQUIRED}else{ES_CONTINUOUS});}self.last_inhibit=Instant::now();}
+if unsafe{IsIconic(self.hwnd)}!=0{return;}if !self.dragging&&self.duration>0.{unsafe{SendMessageW(self.item(SEEK),TBM_SETPOS,1,(self.position/self.duration*SEEK_RANGE as f64)as isize);}}
+let elapsed=if self.boolean("show-remaining"){format!("-{}",cine_core::format_time((self.duration-self.position).max(0.)))}else{cine_core::format_time(self.position)};unsafe{SetWindowTextW(self.item(TIMES),wide(&format!("{} / {}",elapsed,cine_core::format_time(self.duration))).as_ptr());InvalidateRect(self.overlay,null(),0);}
+if self.last_report.elapsed()>=Duration::from_secs(2){log(&self.args.log,&format!("playback time={:.3} duration={:.3} loaded={} paused={}",self.position,self.duration,self.loaded,self.paused));self.last_report=Instant::now();}
+let mut p:POINT=unsafe{zeroed()};unsafe{GetCursorPos(&mut p);}let mut bounds:RECT=unsafe{zeroed()};unsafe{GetWindowRect(self.hwnd,&mut bounds);}let inside=p.x>=bounds.left&&p.x<bounds.right&&p.y>=bounds.top&&p.y<bounds.bottom;if inside&&(p.x!=self.last_pointer.x||p.y!=self.last_pointer.y){self.last_motion=Instant::now();}self.last_pointer=p;let mut hover=false;for h in[self.header,self.overlay]{let mut r:RECT=unsafe{zeroed()};unsafe{GetWindowRect(h,&mut r);}hover|=p.x>=r.left&&p.x<r.right&&p.y>=r.top&&p.y<r.bottom;}
+let visible=!self.loaded||self.dragging||self.menu_open||hover||self.last_motion.elapsed()<Duration::from_secs(2);if visible!=self.overlay_visible{self.overlay_visible=visible;unsafe{ShowWindow(self.header,if visible{SW_SHOWNOACTIVATE}else{SW_HIDE});self.layout();}}
+let mut seek:RECT=unsafe{zeroed()};unsafe{GetWindowRect(self.item(SEEK),&mut seek);}if self.boolean("thumbnail-preview")&&!self.dragging&&p.x>=seek.left&&p.x<seek.right&&p.y>=seek.top&&p.y<seek.bottom&&self.duration>0.{let path=self.value("path");if let Some(path)=path.as_str(){if self.preview.is_none(){self.preview=unsafe{crate::preview::Preview::new(self.hwnd)}.ok();}if let Some(preview)=&mut self.preview{let time=(p.x-seek.left)as f64/(seek.right-seek.left).max(1)as f64*self.duration;preview.request(path,time,(p.x-120).clamp(bounds.left,(bounds.right-240).max(bounds.left)),seek.top-145);}}}else if let Some(preview)=&mut self.preview{preview.hide();}}
+fn icon(&self,id:usize)->Option<&'static str>{Some(match id{PREV=>"cine-skip-backward-symbolic",PLAY=>if self.paused{"cine-playback-start-symbolic"}else{"cine-playback-pause-symbolic"},NEXT=>"cine-skip-forward-symbolic",VOLUME=>if self.value("mute")==true||self.volume==0.{"cine-volume-mute-symbolic"}else if self.volume<33.{"cine-volume-low-symbolic"}else if self.volume<66.{"cine-volume-mid-symbolic"}else if self.volume>100.5{"cine-volume-overamp-symbolic"}else{"cine-volume-max-symbolic"},SUB=>"cine-subtitles-symbolic",AUDIO=>"cine-audio-symbolic",VIDEO=>"cine-video-symbolic",CHAPTER=>"cine-chapters-symbolic",SHUFFLE=>"cine-playlist-shuffle-symbolic",AB=>"cine-ab-loop-symbolic",LOOP=>if self.value("loop-file")=="inf"{"cine-repeat-file-symbolic"}else{"cine-playlist-repeat-symbolic"},PLAYLIST=>"cine-playlist-symbolic",OPTIONS=>"cine-options-symbolic",FULL=>if self.fullscreen{"cine-view-restore-symbolic"}else{"cine-view-fullscreen-symbolic"},MENU=>"open-menu-symbolic",HISTORY=>"document-open-recent-symbolic",MIN=>"window-minimize-symbolic",MAX=>"window-maximize-symbolic",CLOSE=>"window-close-symbolic",BRAND=>"app",_=>return None})}
 }
-fn log(path: &PathBuf, s: &str) {
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) { let _ = writeln!(f, "{s}"); }
-}
-
-struct App {
-    owner: *const RefCell<App>,
-    hwnd: HWND, host: HWND, overlay: HWND, controls: Vec<(usize, HWND)>, font: HFONT, brush: HBRUSH,
-    player: Option<Player>, events: Option<Receiver<Event>>, args: Args,
-    started: Instant, closing: bool, exit_code: i32, loaded: bool, paused: bool,
-    position: f64, duration: f64, volume: f64, dragging: bool, resume_after_seek: bool,
-    fullscreen: bool, placement: WINDOWPLACEMENT, previous_style: u32,
-    last_pointer: POINT, last_motion: Instant, overlay_visible: bool, last_report: Instant,
-    desired_pause: Option<bool>,
-}
-impl Drop for App {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.font.is_null() { DeleteObject(self.font); }
-            if !self.brush.is_null() { DeleteObject(self.brush); }
-        }
-    }
-}
-impl App {
-    fn new(args: Args) -> Self {
-        Self { owner: null(), hwnd: null_mut(), host: null_mut(), overlay: null_mut(), controls: Vec::new(), font: null_mut(), brush: null_mut(),
-            player: None, events: None, args, started: Instant::now(), closing: false, exit_code: 0, loaded: false, paused: false,
-            position: 0.0, duration: 0.0, volume: 100.0, dragging: false, resume_after_seek: false,
-            fullscreen: false, placement: unsafe { zeroed() }, previous_style: 0,
-            last_pointer: POINT { x: i32::MIN, y: i32::MIN }, last_motion: Instant::now(), overlay_visible: true, last_report: Instant::now(), desired_pause: None }
-    }
-    unsafe fn control(&mut self, class: &str, title: &str, id: usize, style: u32) -> Result<HWND, String> {
-        let h = unsafe { CreateWindowExW(0, wide(class).as_ptr(), wide(title).as_ptr(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-            0, 0, 10, 10, self.overlay, id as HMENU, GetModuleHandleW(null()), null()) };
-        if h.is_null() { return Err(format!("Cannot create control {id}: {}", unsafe { GetLastError() })); }
-        unsafe { SendMessageW(h, WM_SETFONT, self.font as usize, 1); }
-        self.controls.push((id, h)); Ok(h)
-    }
-    fn item(&self, id: usize) -> HWND { self.controls.iter().find(|(n, _)| *n == id).map(|(_, h)| *h).unwrap_or(null_mut()) }
-    unsafe fn initialize(&mut self) -> Result<(), String> {
-        self.brush = unsafe { CreateSolidBrush(0x001c1c1c) };
-        self.font = unsafe { CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, wide("Segoe UI").as_ptr()) };
-        self.host = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            0, 0, 900, 600, self.hwnd, null_mut(), GetModuleHandleW(null()), null()) };
-        if self.host.is_null() { return Err("Cannot create video host".into()); }
-        self.overlay = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, wide("CineNativeControls").as_ptr(), null(),
-            WS_POPUP | WS_CLIPCHILDREN, 0, 0, 900, 100, self.hwnd, null_mut(), GetModuleHandleW(null()), self.owner as *const c_void) };
-        if self.overlay.is_null() { return Err("Cannot create controls overlay".into()); }
-        unsafe { SetLayeredWindowAttributes(self.overlay, 0, 238, LWA_ALPHA); }
-        unsafe {
-            self.control("BUTTON", "Open…", OPEN, BS_PUSHBUTTON as u32)?;
-            self.control("BUTTON", "Pause", PLAY, BS_PUSHBUTTON as u32)?;
-            self.control("msctls_trackbar32", "Seek", SEEK, TBS_HORZ | TBS_NOTICKS)?;
-            self.control("msctls_trackbar32", "Volume", VOLUME, TBS_HORZ | TBS_NOTICKS)?;
-            self.control("BUTTON", "Fullscreen", FULL, BS_PUSHBUTTON as u32)?;
-            self.control("STATIC", "0:00 / 0:00", TIMES, 0)?;
-            self.control("STATIC", "Open a video or drop files here", STATUS, 0)?;
-            self.control("STATIC", "", TEST, 0)?;
-            SendMessageW(self.item(SEEK), TBM_SETRANGEMAX, 0, SEEK_RANGE as isize);
-            SendMessageW(self.item(VOLUME), TBM_SETRANGEMAX, 0, 150);
-            SendMessageW(self.item(VOLUME), TBM_SETPOS, 1, 100);
-            SetWindowSubclass(self.item(SEEK), Some(control_proc), 1, self.owner as usize);
-            for (id, h) in &self.controls { if *id != SEEK { SetWindowSubclass(*h, Some(control_proc), 1, self.owner as usize); } }
-            DragAcceptFiles(self.hwnd, 1);
-            self.layout();
-            if setlocale(4, b"C\0".as_ptr().cast()).is_null() { return Err("Cannot set numeric locale".into()); }
-        }
-        let mut options: Vec<(String, String)> = [
-            ("config", "no"), ("terminal", "no"), ("input-default-bindings", "no"), ("keep-open", "yes"),
-            ("hwdec", "auto"), ("demuxer-max-bytes", "33554432"), ("demuxer-max-back-bytes", "16777216"),
-            ("video-timing-offset", "0"), ("auto-window-resize", "no"), ("autocreate-playlist", "no"),
-            ("save-watch-history", "no"), ("save-position-on-quit", "no"), ("osd-bar", "no"),
-        ].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        options.push(("vd-lavc-threads".into(), std::thread::available_parallelism().map(|n| n.get().min(8)).unwrap_or(4).to_string()));
-        let mpv_log = self.args.log.with_extension("mpv.log");
-        options.push(("log-file".into(), mpv_log.to_string_lossy().into_owned()));
-        let (player, events) = unsafe { Player::new_native_window(options, self.host as isize) }?;
-        self.player = Some(player); self.events = Some(events);
-        self.open_files(self.args.media.clone());
-        unsafe { SetTimer(self.hwnd, TIMER, 50, None); ShowWindow(self.overlay, SW_SHOWNOACTIVATE); }
-        log(&self.args.log, "native ready: Win32 controls + mpv D3D11; isolated experiment");
-        Ok(())
-    }
-    fn command(&self, argv: &[&str]) { if !self.closing { if let Some(p) = &self.player { p.command(argv); } } }
-    fn set(&self, name: &str, value: &str) { if !self.closing { if let Some(p) = &self.player { p.set(name, value); } } }
-    fn pause_to(&mut self, paused: bool) { self.desired_pause = Some(paused); self.set("pause", if paused { "yes" } else { "no" }); }
-    fn toggle_pause(&mut self) { self.pause_to(!self.desired_pause.unwrap_or(self.paused)); }
-    fn open_files(&mut self, paths: Vec<String>) {
-        for (i, path) in paths.iter().enumerate() { self.command(&["loadfile", path, if i == 0 { "replace" } else { "append" }]); }
-        if !paths.is_empty() { self.pause_to(false); self.last_motion = Instant::now(); }
-    }
-    unsafe fn layout(&self) {
-        let mut r: RECT = unsafe { zeroed() }; unsafe { GetClientRect(self.hwnd, &mut r); }
-        let width = r.right.max(1); let height = r.bottom.max(1);
-        unsafe { MoveWindow(self.host, 0, 0, width, height, 1); }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as i32;
-        let px = |n: i32| n * dpi / 96;
-        let panel_h = px(112);
-        let mut origin = POINT { x: 0, y: height - panel_h }; unsafe { ClientToScreen(self.hwnd, &mut origin); }
-        unsafe { SetWindowPos(self.overlay, HWND_TOP, origin.x, origin.y, width, panel_h, SWP_NOACTIVATE); }
-        let place = |id: usize, x: i32, y: i32, w: i32, h: i32| unsafe { MoveWindow(self.item(id), x, y, w.max(1), h, 1); };
-        let m = px(16); let gap = px(8); let bh = px(30);
-        place(SEEK, m, px(6), width - m * 2, px(26));
-        place(OPEN, m, px(40), px(80), bh);
-        place(PLAY, m + px(80) + gap, px(40), px(76), bh);
-        place(TIMES, m + px(80 + 76) + gap * 2, px(47), px(160), px(22));
-        place(FULL, width - m - px(104), px(40), px(104), bh);
-        place(VOLUME, width - m - px(104 + 130) - gap, px(42), px(130), px(26));
-        place(STATUS, m, px(82), width - m * 2, px(22));
-        unsafe { InvalidateRect(self.overlay, null(), 0); }
-    }
-    unsafe fn dialog(&mut self) {
-        let mut buffer = vec![0u16; 32768]; let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
-        let filter: Vec<u16> = "Media files\0*.mp4;*.mkv;*.webm;*.avi;*.mov;*.mp3;*.flac;*.m3u;*.m3u8\0All files\0*.*\0\0".encode_utf16().collect();
-        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32; ofn.hwndOwner = self.hwnd;
-        ofn.lpstrFilter = filter.as_ptr(); ofn.lpstrFile = buffer.as_mut_ptr(); ofn.nMaxFile = buffer.len() as u32;
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-        if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
-            let end = buffer.iter().position(|&v| v == 0).unwrap_or(buffer.len()); self.open_files(vec![String::from_utf16_lossy(&buffer[..end])]);
-        }
-        self.last_motion = Instant::now();
-    }
-    unsafe fn toggle_fullscreen(&mut self) {
-        if !self.fullscreen {
-            self.previous_style = unsafe { GetWindowLongPtrW(self.hwnd, GWL_STYLE) } as u32;
-            self.placement.length = size_of::<WINDOWPLACEMENT>() as u32;
-            unsafe { GetWindowPlacement(self.hwnd, &mut self.placement); }
-            let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
-            let mut info: MONITORINFO = unsafe { zeroed() }; info.cbSize = size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-                unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, (self.previous_style & !WS_OVERLAPPEDWINDOW) as isize);
-                    SetWindowPos(self.hwnd, null_mut(), info.rcMonitor.left, info.rcMonitor.top, info.rcMonitor.right - info.rcMonitor.left,
-                        info.rcMonitor.bottom - info.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE); }
-                self.fullscreen = true;
-            }
-        } else {
-            unsafe { SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.previous_style as isize); SetWindowPlacement(self.hwnd, &self.placement);
-                SetWindowPos(self.hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
-            self.fullscreen = false;
-        }
-        self.last_motion = Instant::now(); unsafe { self.layout(); }
-    }
-    unsafe fn key(&mut self, key: usize) {
-        match key as u16 {
-            VK_SPACE => self.toggle_pause(),
-            VK_LEFT => self.command(&["seek", "-5", "relative"]),
-            VK_RIGHT => self.command(&["seek", "5", "relative"]),
-            VK_UP => self.command(&["add", "volume", "5"]),
-            VK_DOWN => self.command(&["add", "volume", "-5"]),
-            VK_F11 => unsafe { self.toggle_fullscreen(); },
-            VK_ESCAPE if self.fullscreen => unsafe { self.toggle_fullscreen(); },
-            0x4f if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 => unsafe { self.dialog(); },
-            _ => {}
-        }
-        self.last_motion = Instant::now();
-    }
-    fn begin_close(&mut self) {
-        if !self.closing { self.closing = true; log(&self.args.log, "shutdown requested"); if let Some(p) = &self.player { p.shutdown(); } }
-    }
-    unsafe fn tick(&mut self) {
-        for _ in 0..256 {
-            let event = self.events.as_ref().map(|r| r.try_recv());
-            match event {
-                Some(Ok(Event::Property { name, value })) => match name.as_str() {
-                    "time-pos" => self.position = value.as_f64().unwrap_or(0.0),
-                    "duration" => self.duration = value.as_f64().unwrap_or(0.0),
-                    "pause" => { self.paused = value.as_bool().unwrap_or(false); if self.desired_pause == Some(self.paused) { self.desired_pause = None; } unsafe { SetWindowTextW(self.item(PLAY), wide(if self.paused { "Play" } else { "Pause" }).as_ptr()); } },
-                    "volume" => { self.volume = value.as_f64().unwrap_or(100.0); unsafe { SendMessageW(self.item(VOLUME), TBM_SETPOS, 1, self.volume as isize); } },
-                    "media-title" => if let Some(s) = value.as_str() { unsafe { SetWindowTextW(self.hwnd, wide(&format!("{s} — Cine Native Experiment")).as_ptr()); } },
-                    "hwdec-current" => { let s = value.as_str().unwrap_or("no"); log(&self.args.log, &format!("hwdec={s}")); unsafe { SetWindowTextW(self.item(STATUS), wide(&format!("Hardware decoding: {s}")).as_ptr()); } },
-                    _ => {}
-                },
-                Some(Ok(Event::FileLoaded)) => { self.loaded = true; log(&self.args.log, "file loaded"); },
-                Some(Ok(Event::Error(s))) => { log(&self.args.log, &format!("ERROR {s}")); unsafe { SetWindowTextW(self.item(STATUS), wide(&s).as_ptr()); } if self.args.smoke { self.exit_code = 1; } },
-                Some(Ok(Event::Log(s))) => log(&self.args.log, &s),
-                Some(Ok(Event::Shutdown)) => self.begin_close(),
-                Some(Err(async_channel::TryRecvError::Closed)) => {
-                    self.player.take(); self.events.take();
-                    if self.args.smoke { log(&self.args.log, "native smoke complete"); }
-                    log(&self.args.log, "native shutdown complete");
-                    unsafe { DestroyWindow(self.overlay); DestroyWindow(self.hwnd); PostQuitMessage(self.exit_code); } return;
-                },
-                _ => break,
-            }
-        }
-        if self.closing { if self.events.is_none() { unsafe { DestroyWindow(self.overlay); DestroyWindow(self.hwnd); PostQuitMessage(self.exit_code); } } return; }
-        if unsafe { IsIconic(self.hwnd) } != 0 { return; }
-        if !self.dragging && self.duration > 0.0 { unsafe { SendMessageW(self.item(SEEK), TBM_SETPOS, 1, (self.position / self.duration * SEEK_RANGE as f64) as isize); } }
-        let times = format!("{} / {}", cine_core::format_time(self.position), cine_core::format_time(self.duration));
-        unsafe { SetWindowTextW(self.item(TIMES), wide(&times).as_ptr()); }
-        if self.last_report.elapsed() >= Duration::from_secs(2) { log(&self.args.log, &format!("playback time={:.3} duration={:.3} loaded={} paused={}", self.position, self.duration, self.loaded, self.paused)); self.last_report = Instant::now(); }
-        let mut pointer: POINT = unsafe { zeroed() }; unsafe { GetCursorPos(&mut pointer); }
-        if pointer.x != self.last_pointer.x || pointer.y != self.last_pointer.y { self.last_motion = Instant::now(); self.last_pointer = pointer; }
-        let mut bounds: RECT = unsafe { zeroed() }; unsafe { GetWindowRect(self.overlay, &mut bounds); }
-        let over_controls = pointer.x >= bounds.left && pointer.x < bounds.right && pointer.y >= bounds.top && pointer.y < bounds.bottom;
-        let visible = !self.loaded || self.paused || self.dragging || over_controls || self.last_motion.elapsed() < Duration::from_secs(3);
-        if visible != self.overlay_visible { self.overlay_visible = visible; unsafe { ShowWindow(self.overlay, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }); } }
-        if (self.args.smoke && self.started.elapsed() >= Duration::from_secs(2)) || self.args.exit_after.is_some_and(|s| self.started.elapsed().as_secs() >= s) { self.begin_close(); }
-    }
-}
-
-unsafe extern "system" fn control_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, data: usize) -> LRESULT {
-    let owner = unsafe { &*(data as *const RefCell<App>) };
-    let Ok(mut app) = owner.try_borrow_mut() else { return unsafe { DefSubclassProc(h, msg, wp, lp) }; };
-    if msg == WM_KEYDOWN && [VK_SPACE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_F11, VK_ESCAPE].contains(&(wp as u16)) {
-        // Arrow keys on trackbars retain standard native keyboard interaction.
-        let slider = h == app.item(SEEK) || h == app.item(VOLUME);
-        if !slider || ![VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].contains(&(wp as u16)) { unsafe { PostMessageW(app.hwnd, WM_APP + 1, wp, 0); } return 0; }
-    }
-    if h == app.item(SEEK) && msg == WM_LBUTTONDOWN { app.dragging = true; app.resume_after_seek = !app.desired_pause.unwrap_or(app.paused); app.pause_to(true); }
-    drop(app);
-    let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
-    let Ok(mut app) = owner.try_borrow_mut() else { return result; };
-    if h == app.item(SEEK) && (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) && app.dragging {
-        let value = unsafe { SendMessageW(h, TBM_GETPOS, 0, 0) } as f64;
-        app.command(&["seek", &(value / SEEK_RANGE as f64 * app.duration).to_string(), "absolute+exact"]);
-        app.dragging = false; let restore = !app.resume_after_seek; app.pause_to(restore);
-    }
-    result
-}
-
-unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = unsafe { &*(lp as *const CREATESTRUCTW) }; unsafe { SetWindowLongPtrW(h, GWLP_USERDATA, cs.lpCreateParams as isize); }
-    }
-    let p = unsafe { GetWindowLongPtrW(h, GWLP_USERDATA) } as *const RefCell<App>;
-    if p.is_null() { return unsafe { DefWindowProcW(h, msg, wp, lp) }; }
-    let owner = unsafe { &*p };
-    let Ok(mut app) = owner.try_borrow_mut() else {
-        // Win32 dispatches synchronously inside layout/control calls. Never
-        // create an aliased &mut App or recursively mutate in-progress state.
-        if msg == WM_CLOSE { unsafe { PostMessageW(h, WM_CLOSE, 0, 0); } return 0; }
-        if msg == WM_SIZE || msg == WM_MOVE { unsafe { PostMessageW(h, WM_APP + 2, 0, 0); } return 0; }
-        if msg == WM_KEYDOWN { unsafe { PostMessageW(h, WM_APP + 1, wp, 0); } return 0; }
-        return unsafe { DefWindowProcW(h, msg, wp, lp) };
-    };
-    let main = h == app.hwnd;
-    match msg {
-        WM_CLOSE => { app.begin_close(); 0 },
-        WM_DESTROY if main => { unsafe { PostQuitMessage(app.exit_code); } 0 },
-        WM_ERASEBKGND => 1,
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => { unsafe { SetTextColor(wp as HDC, 0x00f0f0f0); SetBkColor(wp as HDC, 0x001c1c1c); } app.brush as isize },
-        WM_PAINT if !main => { let mut paint: PAINTSTRUCT = unsafe { zeroed() }; let dc = unsafe { BeginPaint(h, &mut paint) }; unsafe { FillRect(dc, &paint.rcPaint, app.brush); EndPaint(h, &paint); } 0 },
-        WM_SIZE if main => { if wp == SIZE_MINIMIZED as usize { app.overlay_visible = false; unsafe { ShowWindow(app.overlay, SW_HIDE); } } else if !app.host.is_null() { app.overlay_visible = true; unsafe { app.layout(); ShowWindow(app.overlay, SW_SHOWNOACTIVATE); } } 0 },
-        WM_MOVE if main && !app.host.is_null() => { unsafe { app.layout(); } 0 },
-        WM_DPICHANGED if main => { let r = unsafe { &*(lp as *const RECT) }; unsafe { SetWindowPos(h, null_mut(), r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOZORDER | SWP_NOACTIVATE); app.layout(); } 0 },
-        WM_GETMINMAXINFO if main => { let m = unsafe { &mut *(lp as *mut MINMAXINFO) }; m.ptMinTrackSize = POINT { x: 680, y: 320 }; 0 },
-        WM_TIMER if main && wp == TIMER => { unsafe { app.tick(); } 0 },
-        WM_KEYDOWN => { unsafe { PostMessageW(app.hwnd, WM_APP + 1, wp, 0); } 0 },
-        x if x == WM_APP + 1 => { unsafe { app.key(wp); } 0 },
-        x if x == WM_APP + 2 => { if main && !app.host.is_null() { if unsafe { IsIconic(h) } != 0 { app.overlay_visible = false; unsafe { ShowWindow(app.overlay, SW_HIDE); } } else { app.overlay_visible = true; unsafe { app.layout(); ShowWindow(app.overlay, SW_SHOWNOACTIVATE); } } } 0 },
-        WM_COMMAND => { match wp & 0xffff { OPEN => unsafe { app.dialog(); }, PLAY => app.toggle_pause(), FULL => unsafe { app.toggle_fullscreen(); }, _ => {} } 0 },
-        WM_HSCROLL => {
-            let slider = lp as HWND;
-            if slider == app.item(VOLUME) { app.set("volume", &unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) }.to_string()); }
-            else if slider == app.item(SEEK) && !app.dragging { app.command(&["seek", &(unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) } as f64 / SEEK_RANGE as f64 * app.duration).to_string(), "absolute+exact"]); }
-            0
-        },
-        WM_DROPFILES if main => {
-            let drop = wp as HDROP; let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) }; let mut files = Vec::new();
-            for i in 0..count { let len = unsafe { DragQueryFileW(drop, i, null_mut(), 0) }; let mut buf = vec![0; len as usize+1]; unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), len+1); } files.push(String::from_utf16_lossy(&buf[..len as usize])); }
-            unsafe { DragFinish(drop); } app.open_files(files); 0
-        },
-        _ => { drop(app); unsafe { DefWindowProcW(h, msg, wp, lp) } },
-    }
-}
-
-pub fn run() -> i32 {
-    let args = match args() { Ok(a) => a, Err(e) => { unsafe { MessageBoxW(null_mut(), wide(&e).as_ptr(), wide("Cine Native Experiment").as_ptr(), MB_ICONERROR); } return 1; } };
-    let app = Box::new(RefCell::new(App::new(args)));
-    let owner: *const RefCell<App> = &*app;
-    app.borrow_mut().owner = owner;
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let init = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES };
-        InitCommonControlsEx(&init);
-        let instance = GetModuleHandleW(null());
-        for name in ["CineNativeMain", "CineNativeControls"] {
-            let class = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, style: CS_DBLCLKS, lpfnWndProc: Some(window_proc),
-                hInstance: instance, hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
-                lpszClassName: null(), ..zeroed() };
-            // Class registration copies the class name before this temporary dies.
-            let name_wide = wide(name); let class = WNDCLASSEXW { lpszClassName: name_wide.as_ptr(), ..class };
-            if RegisterClassExW(&class) == 0 { log(&app.borrow().args.log, "ERROR register window class"); return 1; }
-        }
-        let hwnd = CreateWindowExW(0, wide("CineNativeMain").as_ptr(), wide("Cine Native Experiment").as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 900, 600, null_mut(), null_mut(), instance, owner as *const c_void);
-        if hwnd.is_null() { log(&app.borrow().args.log, "ERROR create main window"); return 1; }
-        app.borrow_mut().hwnd = hwnd;
-        let initialized = app.borrow_mut().initialize();
-        if let Err(e) = initialized { log(&app.borrow().args.log, &format!("ERROR startup: {e}")); if !app.borrow().args.smoke { MessageBoxW(hwnd, wide(&e).as_ptr(), wide("Cine Native Experiment").as_ptr(), MB_ICONERROR); } DestroyWindow(app.borrow().overlay); DestroyWindow(hwnd); return 1; }
-        ShowWindow(hwnd, SW_SHOW); UpdateWindow(hwnd);
-        let mut msg: MSG = zeroed();
-        loop { let rc = GetMessageW(&mut msg, null_mut(), 0, 0); if rc == 0 { break; } if rc < 0 { app.borrow_mut().exit_code = 1; break; }
-            let (overlay, seek, volume) = { let a = app.borrow(); (a.overlay, a.item(SEEK), a.item(VOLUME)) };
-            if msg.message == WM_KEYDOWN {
-                let k = msg.wParam as u16;
-                let arrow_slider = (msg.hwnd == seek || msg.hwnd == volume) && [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].contains(&k);
-                if !arrow_slider && ([VK_SPACE, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_F11, VK_ESCAPE].contains(&k) || (k == 0x4f && GetKeyState(VK_CONTROL as i32) < 0)) {
-                    app.borrow_mut().key(msg.wParam); continue;
-                }
-            }
-            if IsDialogMessageW(overlay, &msg) == 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        }
-    }
-    let code = app.borrow().exit_code;
-    code
-}
+#[link(name="ole32")]unsafe extern "system"{fn CoTaskMemFree(p:*const c_void);}
+unsafe extern "system" fn control_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,data:usize)->LRESULT{let owner=unsafe{&*(data as *const RefCell<App>)};let Ok(mut app)=owner.try_borrow_mut()else{return unsafe{DefSubclassProc(h,msg,wp,lp)}};
+if h==app.host{match msg{WM_LBUTTONDOWN=>{let n=app.profile.as_ref().map(|p|p.settings.int("left-click")).unwrap_or(2);if n<2{app.click_due=Some(Instant::now()+Duration::from_millis(250));}return 0},WM_LBUTTONDBLCLK=>{app.click_due=None;unsafe{app.toggle_fullscreen();}return 0},WM_RBUTTONUP=>{let n=app.profile.as_ref().map(|p|p.settings.int("right-click")).unwrap_or(0);if n==0{app.toggle_pause();}else if n==1{unsafe{app.popup(&[(PLAY,"Play/Pause".into()),(PREV,"Previous".into()),(NEXT,"Next".into()),(0,String::new()),(M_OPEN,"Open Files".into()),(M_FOLDER,"Open Folder".into()),(M_URL,"Open URL".into()),(0,String::new()),(M_PREF,"Preferences".into()),(M_HISTORY,"Watch History".into()),(PLAYLIST,"Playlist".into())],h);}}return 0},WM_MOUSEWHEEL=>{app.command(&["keypress",if(wp>>16)as u16 as i16>0{"WHEEL_UP"}else{"WHEEL_DOWN"}]);return 0},_=>{}}}
+if msg==WM_KEYDOWN||msg==WM_KEYUP{let slider=h==app.item(SEEK);if !(slider&&[VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN].contains(&(wp as u16))){unsafe{PostMessageW(app.hwnd,WM_APP+1,wp,if msg==WM_KEYUP{1}else{0});}return 0;}}
+if h==app.item(SEEK)&&msg==WM_LBUTTONDOWN{app.dragging=true;app.resume_after_seek=!app.desired_pause.unwrap_or(app.paused);app.pause_to(true);}drop(app);let result=unsafe{DefSubclassProc(h,msg,wp,lp)};let Ok(mut app)=owner.try_borrow_mut()else{return result};if h==app.item(SEEK)&&(msg==WM_LBUTTONUP||msg==WM_CAPTURECHANGED)&&app.dragging{let value=unsafe{SendMessageW(h,TBM_GETPOS,0,0)}as f64;app.command(&["seek",&(value/SEEK_RANGE as f64*app.duration).to_string(),"absolute+exact"]);app.dragging=false;let restore=!app.resume_after_seek;app.pause_to(restore);}result}
+unsafe extern "system" fn window_proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{if msg==WM_NCCREATE{let cs=unsafe{&*(lp as *const CREATESTRUCTW)};unsafe{SetWindowLongPtrW(h,GWLP_USERDATA,cs.lpCreateParams as isize);}}let p=unsafe{GetWindowLongPtrW(h,GWLP_USERDATA)}as *const RefCell<App>;if p.is_null(){return unsafe{DefWindowProcW(h,msg,wp,lp)}}let owner=unsafe{&*p};let Ok(mut app)=owner.try_borrow_mut()else{if msg==WM_CLOSE{unsafe{PostMessageW(h,WM_CLOSE,0,0);}return 0;}if msg==WM_SIZE||msg==WM_MOVE{unsafe{PostMessageW(h,WM_APP+2,0,0);}return 0;}return unsafe{DefWindowProcW(h,msg,wp,lp)}};let main=h==app.hwnd;
+match msg{WM_NCCALCSIZE if main&&wp!=0=>0,WM_NCHITTEST if main=>{drop(app);let result=unsafe{DefWindowProcW(h,msg,wp,lp)};if result!=HTCLIENT as isize{return result;}let a=owner.borrow();let mut r:RECT=unsafe{zeroed()};unsafe{GetWindowRect(h,&mut r);}let x=lp as u16 as i16 as i32;let y=(lp>>16)as u16 as i16 as i32;let edge=8;if !a.fullscreen&&unsafe{IsZoomed(h)}==0{let l=x<r.left+edge;let rr=x>=r.right-edge;let t=y<r.top+edge;let b=y>=r.bottom-edge;return match(l,rr,t,b){(true,_,true,_)=>HTTOPLEFT as isize,(_,true,true,_)=>HTTOPRIGHT as isize,(true,_,_,true)=>HTBOTTOMLEFT as isize,(_,true,_,true)=>HTBOTTOMRIGHT as isize,(true,_,_,_)=>HTLEFT as isize,(_,true,_,_)=>HTRIGHT as isize,(_,_,true,_)=>HTTOP as isize,(_,_,_,true)=>HTBOTTOM as isize,_=>HTCLIENT as isize};}HTCLIENT as isize},WM_CLOSE=>{app.begin_close();0},WM_DESTROY if main=>{unsafe{PostQuitMessage(app.exit_code);}0},WM_ERASEBKGND=>1,WM_CTLCOLORSTATIC|WM_CTLCOLORBTN=>{unsafe{SetTextColor(wp as HDC,0x00e5e5e5);SetBkColor(wp as HDC,0x00060505);}app.brush as isize},WM_DRAWITEM=>{let draw=unsafe{&*(lp as *const DRAWITEMSTRUCT)};let icon=app.icon(draw.CtlID as usize);let active=match draw.CtlID as usize{AB=>app.value("ab-loop-a").as_f64().is_some_and(|n|n>0.),LOOP=>app.value("loop-file")=="inf"||app.value("loop-playlist")=="inf",SHUFFLE=>app.value("cine-shuffled")==true,_=>false};if let Some(p)=&mut app.painter{unsafe{p.button(draw,icon,active);}}1},WM_NOTIFY=>{let header=unsafe{&*(lp as *const NMHDR)};if header.code==NM_CUSTOMDRAW{if let Some(p)=&mut app.painter{if let Some(result)=unsafe{p.slider(lp as *mut NMCUSTOMDRAW)}{return result;}}}drop(app);unsafe{DefWindowProcW(h,msg,wp,lp)}},WM_PAINT=>{let mut ps:PAINTSTRUCT=unsafe{zeroed()};let dc=unsafe{BeginPaint(h,&mut ps)};let mut r:RECT=unsafe{zeroed()};unsafe{GetClientRect(h,&mut r);}let surface=if main{Surface::Start}else if h==app.header{Surface::Header}else{Surface::Controls};if let Some(p)=&mut app.painter{unsafe{p.background(h,dc,&r,surface);}}unsafe{EndPaint(h,&ps);}0},WM_SIZE|WM_MOVE if main=>{if unsafe{IsIconic(h)}!=0{app.overlay_visible=false;unsafe{ShowWindow(app.header,SW_HIDE);ShowWindow(app.overlay,SW_HIDE);}}else if !app.host.is_null(){app.overlay_visible=true;unsafe{app.layout();ShowWindow(app.header,SW_SHOWNOACTIVATE);}}0},WM_DPICHANGED if main=>{let r=unsafe{&*(lp as *const RECT)};unsafe{SetWindowPos(h,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);app.layout();}0},WM_GETMINMAXINFO if main=>{let m=unsafe{&mut*(lp as *mut MINMAXINFO)};let dpi=unsafe{GetDpiForWindow(h)}.max(96)as i32;m.ptMinTrackSize=POINT{x:332*dpi/96,y:187*dpi/96};0},WM_TIMER if main&&wp==TIMER=>{unsafe{app.tick();}0},WM_KEYDOWN|WM_KEYUP=>{unsafe{app.key(wp,msg==WM_KEYDOWN,lp&(1<<30)!=0);}0},WM_KILLFOCUS=>{app.release_space(false);drop(app);unsafe{DefWindowProcW(h,msg,wp,lp)}},WM_LBUTTONDOWN if h==app.header=>{let owner=app.hwnd;drop(app);unsafe{ReleaseCapture();SendMessageW(owner,WM_NCLBUTTONDOWN,HTCAPTION as usize,0);}0},WM_LBUTTONDBLCLK if h==app.header=>{unsafe{app.action(MAX);}0},x if x==WM_APP+1=>{unsafe{app.key(wp,lp==0,false);}0},x if x==WM_APP+2=>{if main&&!app.host.is_null(){unsafe{app.layout();}}0},WM_COMMAND=>{unsafe{app.action(wp&0xffff);}0},WM_HSCROLL=>{if lp as HWND==app.item(SEEK)&&!app.dragging{let pos=unsafe{SendMessageW(lp as HWND,TBM_GETPOS,0,0)}as f64;app.command(&["seek",&(pos/SEEK_RANGE as f64*app.duration).to_string(),"absolute+exact"]);}0},WM_DROPFILES if main=>{let drop=wp as HDROP;let count=unsafe{DragQueryFileW(drop,u32::MAX,null_mut(),0)};let mut paths=Vec::new();for i in 0..count{let n=unsafe{DragQueryFileW(drop,i,null_mut(),0)};let mut b=vec![0u16;n as usize+1];unsafe{DragQueryFileW(drop,i,b.as_mut_ptr(),n+1);}paths.push(String::from_utf16_lossy(&b[..n as usize]));}unsafe{DragFinish(drop);}if paths.len()==1&&PathBuf::from(&paths[0]).extension().is_some_and(|e|["srt","ass","ssa","vtt","sub"].contains(&e.to_string_lossy().to_lowercase().as_str())){app.command(&["sub-add",&paths[0],"select"]);}else{app.open_files(paths,false);}0},_=>{drop(app);unsafe{DefWindowProcW(h,msg,wp,lp)}}}}
+pub fn run()->i32{let args=match args(){Ok(a)=>a,Err(e)=>{unsafe{MessageBoxW(null_mut(),wide(&e).as_ptr(),wide("Cine").as_ptr(),MB_ICONERROR);}return 1}};let app=Box::new(RefCell::new(App::new(args)));let owner:*const RefCell<App>=&*app;app.borrow_mut().owner=owner;unsafe{SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);let init=INITCOMMONCONTROLSEX{dwSize:size_of::<INITCOMMONCONTROLSEX>()as u32,dwICC:ICC_BAR_CLASSES|ICC_STANDARD_CLASSES|ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);let instance=GetModuleHandleW(null());for name in["CineNativeMain","CineNativeControls"]{let n=wide(name);let class=WNDCLASSEXW{cbSize:size_of::<WNDCLASSEXW>()as u32,style:CS_DBLCLKS,lpfnWndProc:Some(window_proc),hInstance:instance,hCursor:LoadCursorW(null_mut(),IDC_ARROW),hbrBackground:GetStockObject(BLACK_BRUSH)as HBRUSH,lpszClassName:n.as_ptr(),..zeroed()};if RegisterClassExW(&class)==0{return 1;}}let dpi=GetDpiForSystem().max(96)as i32;let hwnd=CreateWindowExW(0,wide("CineNativeMain").as_ptr(),wide("Cine").as_ptr(),WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,800*dpi/96,600*dpi/96,null_mut(),null_mut(),instance,owner.cast());if hwnd.is_null(){return 1;}app.borrow_mut().hwnd=hwnd;let initialized=app.borrow_mut().initialize();if let Err(e)=initialized{log(&app.borrow().args.log,&format!("ERROR startup: {e}"));if !app.borrow().args.smoke{MessageBoxW(hwnd,wide(&e).as_ptr(),wide("Cine").as_ptr(),MB_ICONERROR);}DestroyWindow(app.borrow().overlay);DestroyWindow(app.borrow().header);DestroyWindow(hwnd);return 1;}SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);ShowWindow(hwnd,if app.borrow().boolean("is-maximized"){SW_MAXIMIZE}else{SW_SHOW});UpdateWindow(hwnd);let mut msg:MSG=zeroed();loop{let rc=GetMessageW(&mut msg,null_mut(),0,0);if rc==0{break;}if rc<0{app.borrow_mut().exit_code=1;break;}while glib::MainContext::default().pending(){glib::MainContext::default().iteration(false);}let(overlay,header,seek)={let a=app.borrow();(a.overlay,a.header,a.item(SEEK))};if msg.message==WM_KEYDOWN||msg.message==WM_KEYUP{let mut cls=[0u16;64];GetClassNameW(msg.hwnd,cls.as_mut_ptr(),64);let class=String::from_utf16_lossy(&cls[..cls.iter().position(|&n|n==0).unwrap_or(64)]);let arrow_slider=msg.hwnd==seek&&[VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN].contains(&(msg.wParam as u16));if class!="Edit"&&!arrow_slider&&msg.wParam as u16!=VK_TAB{app.borrow_mut().key(msg.wParam,msg.message==WM_KEYDOWN,msg.lParam&(1<<30)!=0);continue;}}if IsDialogMessageW(overlay,&msg)==0&&IsDialogMessageW(header,&msg)==0{TranslateMessage(&msg);DispatchMessageW(&msg);}let pending=app.borrow_mut().pending_dialog.take();if let Some(kind)=pending{let snapshot={let a=app.borrow();a.profile.as_ref().zip(a.player.as_ref()).map(|(profile,player)|(a.hwnd,Snapshot{properties:a.properties.clone(),config_dir:profile.directory.clone(),settings:profile.settings.clone(),player:player.clone()}))};if let Some((hwnd,snapshot))=snapshot{app.borrow_mut().menu_open=true;let actions=dialogs::show(hwnd,kind,&snapshot);let mut a=app.borrow_mut();a.menu_open=false;for action in actions{a.apply_action(action);}if matches!(kind,Kind::Preferences){if let(Some(p),Some(player))=(&a.profile,&a.player){p.apply_live(player);}}a.last_motion=Instant::now();}}}}let code=app.borrow().exit_code;code}

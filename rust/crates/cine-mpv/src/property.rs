@@ -111,7 +111,8 @@ pub(crate) const OBSERVED: &[&str] = &[
     "sub-font", "sub-font-size", "sub-color", "sub-border-color", "sub-back-color",
     "sub-border-size", "sub-shadow-offset", "sub-pos", "sub-ass-override",
     "alang", "slang", "hwdec", "hwdec-current", "audio-device", "audio-devices", "af", "vf",
-    "input-bindings",
+    "input-bindings", "watch-history-path", "save-position-on-quit", "auto-window-resize",
+    "sub-border-style", "sub-shadow-color",
 ];
 
 #[cfg(test)]
