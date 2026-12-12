@@ -156,7 +156,7 @@ impl Dialog {
         }
         // Measure wrapped help text against the actual card width and reserve
         // extra row space. Small owners also stack preference value controls.
-        self.reflow.clear();let mut help_heights=HashMap::new();let narrow=cw<430;
+        self.reflow.clear();self.arranged.clear();let mut help_heights=HashMap::new();let narrow=cw<430;
         if matches!(self.kind,Kind::Preferences) {
             let dc=GetDC(self.hwnd);let old=SelectObject(dc,self.font);
             for c in &self.controls {
@@ -207,7 +207,12 @@ impl Dialog {
             if compact&&c.id==0{x=58;w=(right-116-x).max(40);}
             if matches!(self.kind,Kind::Preferences)&&background_color.is_some_and(|n|c.id==PICK_FIELD+n){SetWindowPos(c.hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
             if c.id>=FIELD_HELP&&c.id<FIELD_HELP+self.fields.len(){SetWindowPos(c.hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);}
-            MoveWindow(c.hwnd,scale(x),scale(y),scale(w.max(1)),scale(h),0);
+            self.arranged.insert(c.hwnd as usize,(y,h));
+            // Keep tab stops alive, but put fully clipped children above the
+            // client boundary. Empty window regions alone still leave visible
+            // control pixels on the tested Windows/DWM path.
+            let physical_y=if c.id!=CLOSE&&y+h<=52 {-h-2}else{y};
+            MoveWindow(c.hwnd,scale(x),scale(physical_y),scale(w.max(1)),scale(h),0);
             // Child windows otherwise paint over the fixed header when scrolled.
             // A region clips pixels while retaining visible/tab-stop semantics.
             let clip=CreateRectRgn(0,scale((52-y).clamp(0,h.max(0))),scale(w.max(1)),scale(h));

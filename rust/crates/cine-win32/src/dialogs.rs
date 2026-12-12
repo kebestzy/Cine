@@ -117,7 +117,7 @@ struct Dialog {
     scroll:i32, content_height:i32, dpi:i32, playlist:Vec<PlaylistRow>, rows:Vec<Option<usize>>,
     history:Vec<cine_core::HistoryEntry>, history_rx:Option<mpsc::Receiver<Result<Vec<cine_core::HistoryEntry>,String>>>,
     all:bool, closed:bool, ready:bool,
-    painter:Option<Painter>, groups:Vec<(i32,i32)>, reflow:Vec<(i32,i32)>, drag:Option<DragRow>, search_open:bool,
+    painter:Option<Painter>, groups:Vec<(i32,i32)>, reflow:Vec<(i32,i32)>, arranged:HashMap<usize,(i32,i32)>, drag:Option<DragRow>, search_open:bool,
 }
 impl Drop for Dialog { fn drop(&mut self) { unsafe { if !self.font.is_null() {DeleteObject(self.font);} for brush in [self.brush,self.card_brush,self.field_brush] {if !brush.is_null() {DeleteObject(brush);}} } } }
 struct OwnerGuard { owner:HWND, enabled:bool, focus:HWND }
@@ -140,7 +140,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     let dpi=if owner.is_null() {96} else {GetDpiForWindow(owner).max(96)} as i32;
     let brush=CreateSolidBrush(kind.background());
     let font=CreateFontW(-(14*dpi+48)/96,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr());
-    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,card_brush:CreateSolidBrush(CARD),field_brush:CreateSolidBrush(FIELD_BG),font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),reflow:Vec::new(),drag:None,search_open:false }));
+    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,card_brush:CreateSolidBrush(CARD),field_brush:CreateSolidBrush(FIELD_BG),font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),reflow:Vec::new(),arranged:HashMap::new(),drag:None,search_open:false }));
     let pointer=&*state as *const RefCell<Dialog>;
     state.get_mut().pointer=pointer;
     let title=kind.title();
@@ -350,10 +350,12 @@ self.sync_resets();self.empty_state();
     unsafe fn reveal_focus(&mut self,focus:HWND) {
         if !self.controls.iter().any(|c|c.hwnd==focus&&!c.bottom&&c.id!=CLOSE) || matches!(self.kind,Kind::Playlist|Kind::History) {return;}
         let mut client:RECT=zeroed();GetClientRect(self.hwnd,&mut client);
-        let mut rect:RECT=zeroed();if GetWindowRect(focus,&mut rect)==0 {return;}
-        MapWindowPoints(null_mut(),self.hwnd,(&mut rect as *mut RECT).cast(),2);
+        // A fully scrolled-out HWND is parked above the client. Use its intended
+        // layout position so Tab can still reveal it at the correct scroll offset.
+        let Some(&(y,height))=self.arranged.get(&(focus as usize)) else{return;};
+        let rect_top=y*self.dpi/96;let rect_bottom=(y+height)*self.dpi/96;
         let top=52*self.dpi/96;let bottom=client.bottom-8*self.dpi/96;
-        let delta=if rect.top<top {rect.top-top}else if rect.bottom>bottom {rect.bottom-bottom}else{0};
+        let delta=if rect_top<top {rect_top-top}else if rect_bottom>bottom {rect_bottom-bottom}else{0};
         if delta!=0 {let offset=if delta>0 {(delta*96+self.dpi-1)/self.dpi}else{(delta*96-self.dpi+1)/self.dpi};self.scroll+=offset;self.layout();}
     }
     unsafe fn add_field(&mut self,key:&'static str,label:&str,kind:FieldType,setting:bool,default:Value,y:i32)->Result<(),String> {
