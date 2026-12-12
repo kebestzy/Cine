@@ -1,35 +1,49 @@
-# Cine Native experiment
+# Cine Native parity development
 
-This separate Windows target measures Win32 controls over libmpv's native D3D11
-video output. The existing GTK frontend, installer and profile are retained.
-It is not the full Cine replacement yet.
+This separate Windows frontend uses Win32 controls and libmpv's native D3D11
+video output. The established GTK application and installer remain available
+while native visual and behavior parity is validated. See [NATIVE_PARITY.md](../../../NATIVE_PARITY.md)
+for the acceptance matrix.
 
-Build in GitHub Actions with **Build Native Experiment**. Run the portable
-`Cine-Native.exe [media ...]`; no developer runtime installation is required.
+Build through GitHub Actions **Build Native Experiment**. The workflow assembles
+an independent portable ZIP and a per-user `CineNativeSetup` installer, including
+libmpv's recursive runtime dependencies, original Cine icons, translation
+catalogs, GSettings schema, fontconfig configuration, and verified yt-dlp helper.
+No local development toolchain is required to use the package.
 
-Implemented: file dialog and file drop, multiple-file playlist loading, pause,
-seek, volume, fullscreen, a translucent owned controls window, keyboard focus
-and shortcuts, monitor DPI sizing, asynchronous mpv shutdown. Controls hide
-after three seconds of inactivity and remain visible while paused or seeking.
+The current implementation includes custom Cine header and playback controls,
+a volume popover, playlist search/reorder/export, history, preferences, playback
+options, tracks/chapters, URL opening, shortcuts, session/config compatibility,
+local seek previews, playback feedback, and gettext/RTL support. These features
+are integration drafts pending built screenshot and behavior acceptance; native
+Windows menus and dialogs still differ visually from GTK.
 
-Shortcuts: Ctrl+O opens a file, Space toggles pause, Left/Right seek five seconds,
-Up/Down change volume, F11 toggles fullscreen, Escape leaves fullscreen. Native
-trackbars retain arrow-key interaction when focused; Tab traverses controls.
+Run `Cine-Native.exe [media ...]`. Development runs use an explicit in-memory
+GSettings backend and a separate temporary file profile by default. Use
+`--profile PATH` for a repeatable isolated file profile. Existing Cine settings
+and files are used only with `--use-cine-profile`; combining it with `--profile`
+overrides the files directory while retaining the shared settings namespace.
+`--new-window` bypasses shared-profile file-open forwarding.
 
-The experiment uses `config=no`, disables history/watch-later writes, and never
-opens the production Cine settings/history. Default diagnostic log:
-`%TEMP%/cine-native-experiment.log`; override with `--log PATH`.
-`--exit-after SECONDS` supports measured playback runs. `--smoke-test` creates
-windows and mpv, then shuts down and logs `native smoke complete` after channel
-closure. This no-media smoke is not a D3D11 playback or overlay assertion.
+`mpv.conf`, `input.conf`, session M3U8, watch-later and JSONL history live in the
+selected profile. History writes are serialized through the shared locked Rust
+service; mpv's own history writer stays disabled. Video and preview host windows
+remain alive through worker teardown and accepted history writes drain on close.
 
-Not yet migrated: Cine's playlist/history/preferences dialogs, translations,
-thumbnail preview, audio/subtitle menus, session/config compatibility, screenshot
-UI, and installer integration. Those remain available in the GTK build and
-must reach parity before this experiment can replace it.
+Common shortcuts: Ctrl+O opens files, Ctrl+Shift+O adds files, Ctrl+F opens a
+folder, Ctrl+Shift+I adds a folder, Ctrl+U opens a URL, Ctrl+P opens the playlist,
+Ctrl+H opens history, Ctrl+, opens preferences, F11 toggles fullscreen, and
+Escape exits fullscreen or dismisses a popover. Space toggles playback when the
+video has focus; holding it temporarily doubles speed. Focused standard controls
+retain their keyboard interaction and Tab traverses visible enabled controls.
 
-Acceptance: qualify a release artifact locally with real video, inspect the
-translucent overlay, exercise pause/seek/fullscreen/resize/focus/close, and
-measure Private Bytes and Working Set separately. Use identical media and
-window size for comparisons. A hosted-runner smoke cannot certify hardware
-video playback. No full-player RAM claim follows from a minimal prototype.
+Diagnostics default to `%TEMP%/cine-native-experiment.log`; override with
+`--log PATH`. `--exit-after SECONDS` bounds measured runs. `--smoke-test` creates
+windows and mpv, then closes and logs `native smoke complete` after channel
+closure. A no-media hosted-runner smoke does not validate hardware playback.
+
+Acceptance requires actual video and matching-media comparisons, screenshots of
+main/dialog surfaces at multiple sizes, settings and persistence regression,
+keyboard/mouse/focus checks, preview shutdown, and separate installer validation.
+Measure Private Bytes and Working Set separately. Earlier minimal-prototype RAM
+results do not establish full-player memory usage.
