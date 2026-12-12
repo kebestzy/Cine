@@ -16,11 +16,6 @@ use std::{
 
 const SCHEMA: &str = "io.github.diegopvlk.Cine";
 const SESSION: &str = "last-playlist/last-playlist.m3u8";
-const LIVE_KEYS: &[&str] = &[
-    "subtitle-color", "subtitle-font", "subtitle-scale", "subtitle-languages",
-    "audio-languages", "subtitle-bg", "save-video-position", "auto-window-resize",
-    "hwdec", "volume",
-];
 
 pub struct Profile {
     pub settings: gio::Settings,
@@ -95,10 +90,10 @@ impl Profile {
             ("alang".into(), settings.string("audio-languages").to_string()),
             ("hwdec".into(), yes_auto(settings.boolean("hwdec")).into()),
             ("auto-window-resize".into(), yes_no(settings.boolean("auto-window-resize")).into()),
-            ("sub-back-color".into(), settings.string("subtitle-bg-color").to_string()),
-            ("sub-border-style".into(), border_style(settings.boolean("subtitle-bg")).into()),
+
             ("save-position-on-quit".into(), yes_no(settings.boolean("save-video-position")).into()),
         ]);
+        options.extend(self.live_options("subtitle-bg", None));
         options.extend(memory_options());
         if let Some(directory) = &self.screenshots {
             options.push(("screenshot-directory".into(), directory.to_string_lossy().into_owned()));
@@ -121,15 +116,6 @@ impl Profile {
         if self.settings.boolean("normalize-volume") {
             player.command(&["af", "add", "@cine_loudnorm:lavfi=[loudnorm=I=-20]"]);
         }
-    }
-
-    /// Apply all playback preferences. For individual changes, use apply_setting
-    /// with the observed mpv property to retain custom hardware decoder drivers.
-    /// Window-only settings (offload, clicks, maximization, etc.) stay with UI.
-    pub fn apply_live(&self, player: &cine_mpv::Player, current_hwdec: Option<&Value>) {
-        for key in LIVE_KEYS { self.apply_setting(player, key, if *key == "hwdec" { current_hwdec } else { None }); }
-        self.apply_setting(player, "normalize-volume", None);
-        self.apply_loop(player);
     }
 
     /// Apply one changed GSettings key using the GTK preference mappings.
@@ -338,6 +324,9 @@ mod tests {
         assert_eq!(options["config"], "yes");
         assert_eq!(options["save-watch-history"], "no");
         assert_eq!(options["volume"], "37");
+        assert_eq!(options["sub-border-style"], "background-box");
+        assert_eq!(options["sub-shadow-offset"], "8");
+        assert_eq!(options["sub-border-color"], "#aa112233");
         assert_eq!(PathBuf::from(&options["config-dir"]), first_dir.0);
         assert!(PathBuf::from(&options["screenshot-directory"]).starts_with(&first.directory));
         assert_eq!(PathBuf::from(&options["input-conf"]), first.input_path());

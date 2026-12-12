@@ -41,10 +41,21 @@ Local evidence is retained outside the repository under `D:/Cine/artifacts/`:
 - `native-fe0f5fc-keyboard/result.json`: volume/Escape, fullscreen restoration including borderless client, host Alt+F4 drain passed.
 - `native-fe0f5fc-instance/result.json`: sandboxed persistent keyfile settings, relative-path forwarding with open-new-windows=false, explicit --new-window, volume restart persistence and window drain passed. Established user settings were not used.
 - `native-fe0f5fc-installer/result.json`: temporary Unicode installation, independent registration/Open With, clean-PATH smoke, uninstall cleanup and retained GTK ProgID passed.
-- `native-fe0f5fc-dialogs/`: seven dialogs kept playback event delivery and restored the owner. URL nonblank automation failed; corrected in the next draft and awaiting runtime rerun.
+- `native-fe0f5fc-dialogs/`: seven dialogs kept playback event delivery and restored the owner. URL automation was subsequently corrected to use Unicode WM_SETTEXT/WM_GETTEXT; all URL checks passed on 445ccb4 and f23c376.
 - `ram-native-parity-fe0f5fc.json`: playback/hardware decode/pause/seek/drag/volume/fullscreen/resize passed; overlay restoration after minimize failed. Memory samples used 800x450 after startup auto-resize, so the 98.4 MiB private result is not a matched 900x600 comparison.
 
-Actual screenshots exposed an opaque title label, inconsistent font/backgrounds, duplicate standard dialog captions, white native combo fields, oversized dialogs, and opaque video controls. These remain acceptance issues until the corrected build is captured and compared. Gradients, detailed GTK sheet/widget appearance, alpha color picking, RTL/mixed DPI and accessibility also require built acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
+## Built visual follow-up (f23c376)
+
+All four workflows succeeded for `f23c376`, including native run `48952249884`. Full portable and independent installer passed CRC/SHA256 verification. The separately downloaded executable matched the expected artifact and was exercised with the previously verified runtime bundle.
+
+- `native-f23c376-dialogs/result.json`: all seven modal event/owner checks, Unicode/blank/nonblank URL checks, and drained shutdown passed.
+- `native-f23c376-languages/result.json`: Indonesian `Buka`, Arabic translated Open with mirrored header geometry, and `zz:id` catalog fallback passed; every process drained. Screenshots cover idle and Preferences. This does not establish all RTL dialogs or mixed-DPI acceptance.
+- Screenshots now show a single custom dialog header, matching preference-card label backgrounds, dark combo fields, explicit Segoe UI Semibold, and transparent black gradients above D3D11 video. The scrim uploads only its UI gradient bitmap; it never reads video pixels.
+- Corrected post-load placement on 445ccb4 produced 900x600 outer-window medians of 99.3 MiB private / 105.0 MiB working set for the 360p media, and 194.2 / 150.3 MiB for synthetic 1080p. The same-media GTK 360p baseline was 282.3 / 299.3 MiB. These measurements precede the scrim and latest feature corrections and need repetition on the final build.
+
+Follow-up source corrections remove blanket preference reapplication, persist committed settings immediately, complete initial subtitle-background styling, preserve explicit New Window session semantics, enable/disable restoration after explicit Save/Clear, and give thumbnails hardware policy, URI normalization and unchanged-target deduplication. These corrections require their own successful build and runtime acceptance. Narrow seek-thumb painting also needs a new capture after deferred redraw changes.
+
+Detailed GTK sheet/widget appearance, alpha color picking, menu styling, transitions, mixed DPI and accessibility still require acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
 
 ## Source discrepancies to track
 

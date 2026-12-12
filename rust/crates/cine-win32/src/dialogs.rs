@@ -511,11 +511,26 @@ self.sync_resets();self.empty_state();
         if value!=f.value {self.write_field(n,value);}
     }
     unsafe fn refresh_field(&self,n:usize) {let f=&self.fields[n];let h=self.item(FIRST_FIELD+n);match &f.kind {FieldType::Bool=>{SendMessageW(h,BM_SETCHECK,if f.value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);},FieldType::Choice(_)=>{let selected=if f.key=="loop-state" {match f.value.as_str().unwrap_or("off") {"playlist"=>1,"file"=>2,_=>0}}else if f.key=="video-aspect-override" {RATIO_VALUES.iter().position(|r|(*r-numeric(&f.value,-1.0)).abs()<0.001).unwrap_or(0)}else if f.key=="video-crop" {f.value.as_str().and_then(|s|s.split_once('x')).and_then(|(w,h)|Some(w.parse::<f64>().ok()?/h.parse::<f64>().ok()?)).and_then(|r|RATIO_VALUES.iter().position(|v|(*v-r).abs()<0.01)).unwrap_or(0)}else{f.value.as_u64().unwrap_or(0) as usize};SendMessageW(h,CB_SETCURSEL,selected,0);},_=>self.set_text(FIRST_FIELD+n,&f.value.as_str().map(str::to_owned).unwrap_or_else(||f.value.to_string()))}}
-    unsafe fn write_field(&mut self,n:usize,value:Value) {let key=self.fields[n].key;self.fields[n].value=value.clone();self.refresh_field(n);if self.fields[n].setting {self.actions.push(Action::Setting(key.into(),value.clone()));self.apply_setting(key,&value);}else {let text=if key=="video-aspect-override"&&numeric(&value,-1.0)<0.0 {"no".into()}else{value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())};self.set(key,&text);}self.status("");self.sync_resets();InvalidateRect(self.hwnd,null(),0);}
+    unsafe fn write_field(&mut self,n:usize,value:Value) {
+        let key=self.fields[n].key;
+        if self.fields[n].setting {
+            let settings=&self.snapshot.settings;
+            let result=match &value {
+                Value::Bool(v)=>settings.set_boolean(key,*v),
+                Value::Number(v)=>if settings.value(key).type_().as_str()=="d" {settings.set_double(key,v.as_f64().unwrap_or(0.0))}else{settings.set_int(key,v.as_i64().unwrap_or(0) as i32)},
+                Value::String(v)=>settings.set_string(key,v),
+                _=>Err(glib::bool_error!("Unsupported setting value")),
+            };
+            if let Err(error)=result {self.refresh_field(n);self.status(&format!("{} ({key}): {error}",tr("Could not save setting")));return;}
+        }
+        self.fields[n].value=value.clone();self.refresh_field(n);
+        if self.fields[n].setting {self.apply_setting(key,&value);}else {let text=if key=="video-aspect-override"&&numeric(&value,-1.0)<0.0 {"no".into()}else{value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())};self.set(key,&text);}
+        self.status("");self.sync_resets();InvalidateRect(self.hwnd,null(),0);
+    }
     fn apply_setting(&mut self,key:&str,v:&Value) {
         let text=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());let enabled=v.as_bool().unwrap_or(false);
         match key {
-            "subtitle-color"=>self.set("sub-color",&text),"subtitle-font"=>self.set("sub-font",&text),"subtitle-scale"=>self.set("sub-scale",&text),"subtitle-languages"=>self.set("slang",&text),"audio-languages"=>self.set("alang",&text),"volume"=>self.set("volume",&text),
+            "subtitle-color"=>self.set("sub-color",&text),"subtitle-font"=>self.set("sub-font",if cfg!(windows)&&text.starts_with("Adwaita Sans") {"Segoe UI Semibold"}else{&text}),"subtitle-scale"=>self.set("sub-scale",&text),"subtitle-languages"=>self.set("slang",&text),"audio-languages"=>self.set("alang",&text),"volume"=>self.set("volume",&text),
             "subtitle-bg"|"subtitle-bg-color"=>{let field=|key:&str|self.fields.iter().find(|f|f.key==key).map(|f|f.value.clone()).unwrap_or(Value::Null);let enabled=field("subtitle-bg").as_bool().unwrap_or(false);let color=field("subtitle-bg-color");let color=color.as_str().unwrap_or("#97000000");self.set("sub-border-style",if enabled {"background-box"}else{"outline-and-shadow"});self.set("sub-shadow-offset",if enabled {"8"}else{"0.6"});self.set("sub-back-color",if enabled {color}else{"#97000000"});self.set("sub-border-color",if enabled {color}else{"#B6000000"});if !enabled {self.set("sub-shadow-color","#97000000");}}
             "save-video-position"=>self.set("save-position-on-quit",if enabled {"yes"}else{"no"}),"auto-window-resize"=>self.set("auto-window-resize",if enabled {"yes"}else{"no"}),
             "hwdec"=>{let current=self.value("hwdec");let mut drivers:Vec<String>=if let Some(a)=current.as_array() {a.iter().filter_map(|v|v.as_str().map(str::to_owned)).collect()}else{current.as_str().unwrap_or("").split(',').filter(|s|!s.is_empty()).map(str::to_owned).collect()};drivers.retain(|s|s!="auto"&&s!="no");if enabled {drivers.push("auto".into());}else{drivers.insert(0,"no".into());}self.set("hwdec",&drivers.join(","));}

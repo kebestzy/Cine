@@ -8,6 +8,7 @@
 
 use async_channel::{Receiver, TryRecvError};
 use cine_mpv::{Event, Player};
+use gio::prelude::FileExt;
 use std::{
     marker::PhantomData,
     path::Path,
@@ -26,9 +27,47 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const SS_BLACKRECT: u32 = 4;
 const EVENT_BUDGET: usize = 512;
 
+#[derive(Clone, Debug, PartialEq)]
 struct Request {
     path: String,
     seconds: f64,
+}
+
+// Keep normalization independent of file existence so URI handling and target
+// equality can be checked without creating a popup or touching the filesystem.
+fn normalize_request(path: &str, seconds: f64) -> Option<Request> {
+    if !seconds.is_finite() || path.contains('\0') || !cine_core::is_local_path(path) {
+        return None;
+    }
+    let path = if path.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file")) {
+        // Decode before checking the filesystem; do not mistake a drive-letter
+        // path for a URI. Reject encoded NULs as well as literal ones.
+        if path.contains("%00") {
+            return None;
+        }
+        gio::File::for_uri(path).path()?
+    } else {
+        Path::new(path).to_path_buf()
+    };
+    // Absolute filenames prevent mpv interpreting relative names such as "-"
+    // as an input protocol instead of an ordinary local file.
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let path = path.to_str()?;
+    if path.contains('\0') {
+        return None;
+    }
+    Some(Request { path: path.to_owned(), seconds: seconds.max(0.0) })
+}
+
+fn queue_latest(pending: &mut Option<Request>, last_target: &mut Option<Request>, request: Request) {
+    if last_target.as_ref() != Some(&request) {
+        *last_target = Some(request.clone());
+        *pending = Some(request);
+    }
 }
 
 /// An owned, nonactivating popup and its second, paused, silent mpv core.
@@ -42,7 +81,9 @@ pub struct Preview {
     player: Option<Player>,
     events: Option<Receiver<Event>>,
     pending: Option<Request>,
+    last_target: Option<Request>,
     path: Option<String>,
+    hwdec: bool,
     ready: bool,
     seeking: bool,
     stopping: bool,
@@ -60,7 +101,7 @@ impl Preview {
     /// # Safety
     /// `owner` must be a live HWND owned by the calling thread, and must remain
     /// alive until `close` followed by `is_closed`, or until this value is dropped.
-    pub unsafe fn new(owner: HWND) -> Result<Self, String> {
+    pub unsafe fn new(owner: HWND, hwdec: bool) -> Result<Self, String> {
         if owner.is_null() || unsafe { IsWindow(owner) } == 0 {
             return Err("Thumbnail owner HWND is not a live window".into());
         }
@@ -70,7 +111,9 @@ impl Preview {
             player: None,
             events: None,
             pending: None,
+            last_target: None,
             path: None,
+            hwdec,
             ready: false,
             seeking: false,
             stopping: false,
@@ -84,6 +127,20 @@ impl Preview {
         Ok(preview)
     }
 
+    /// Update hardware decoding only when the policy changes. Retain it for
+    /// the next core if the current one is absent or already shutting down.
+    pub fn set_hwdec(&mut self, hwdec: bool) {
+        if self.hwdec == hwdec {
+            return;
+        }
+        self.hwdec = hwdec;
+        if !self.stopping && !self.closing {
+            if let Some(player) = &self.player {
+                player.set("hwdec", if hwdec { "auto" } else { "no" });
+            }
+        }
+    }
+
     /// Retain only the latest hover request. Remote URLs, missing files and
     /// nonfinite times dismiss the popup. Negative times seek to the beginning.
     /// Actual loads/seeks are submitted by `tick`, after queued events are drained.
@@ -91,28 +148,13 @@ impl Preview {
         if self.closing {
             return;
         }
-        if !seconds.is_finite()
-            || path.contains('\0')
-            || !cine_core::is_local_path(path)
-            || !Path::new(path).is_file()
-        {
+        let Some(request) = normalize_request(path, seconds)
+            .filter(|request| Path::new(&request.path).is_file())
+        else {
             self.hide();
             return;
-        }
-        // An absolute filename also prevents mpv interpreting relative names
-        // such as "-" as an input protocol instead of an ordinary local file.
-        let path = if Path::new(path).is_absolute() {
-            path.to_owned()
-        } else {
-            match std::env::current_dir() {
-                Ok(directory) => directory.join(path).to_string_lossy().into_owned(),
-                Err(_) => {
-                    self.hide();
-                    return;
-                }
-            }
         };
-        self.pending = Some(Request { path, seconds: seconds.max(0.0) });
+        queue_latest(&mut self.pending, &mut self.last_target, request);
         self.x = x;
         self.y = y;
         self.hidden_since = None;
@@ -125,6 +167,7 @@ impl Preview {
     /// Dismiss immediately; repeated hides do not extend the ten-second timeout.
     pub fn hide(&mut self) {
         self.pending = None;
+        self.last_target = None;
         self.hidden_since.get_or_insert_with(Instant::now);
         if !self.host.is_null() {
             unsafe { ShowWindow(self.host, SW_HIDE); }
@@ -161,8 +204,10 @@ impl Preview {
                 Ok(Event::Error(error)) if !self.stopping => {
                     eprintln!("Thumbnail: {error}");
                     if error.starts_with("command seek:") {
+                        self.last_target = None;
                         self.seeking = false;
                     } else if error.starts_with("command loadfile:") || error.starts_with("playback:") {
+                        self.last_target = None;
                         // Failed loads need not produce FileLoaded. Clear the
                         // failed request so it cannot be retried on every tick.
                         self.ready = false;
@@ -241,7 +286,7 @@ impl Preview {
         let options = [
             ("config", "no"), ("load-scripts", "no"), ("ytdl", "no"),
             ("audio", "no"), ("sub", "no"), ("pause", "yes"),
-            ("keep-open", "yes"), ("hwdec", "auto"), ("vd-lavc-threads", "2"),
+            ("keep-open", "yes"), ("hwdec", if self.hwdec { "auto" } else { "no" }), ("vd-lavc-threads", "2"),
             ("demuxer-max-bytes", "131072"), ("demuxer-max-back-bytes", "0"),
             ("demuxer-readahead-secs", "0"), ("video-timing-offset", "0"),
             ("osc", "no"), ("terminal", "no"), ("osd-level", "0"),
@@ -280,6 +325,9 @@ impl Preview {
             player.command(&["loadfile", &request.path, "replace"]);
         } else if self.ready {
             let request = self.pending.take().expect("pending request checked above");
+            // Teardown or a preceding failure may have cleared the marker while
+            // retaining this latest request. Remember it again when dispatched.
+            self.last_target = Some(request.clone());
             self.seeking = true;
             player.command(&["seek", &request.seconds.to_string(), "absolute+keyframes"]);
         }
@@ -300,6 +348,7 @@ impl Preview {
     }
 
     fn stop(&mut self) {
+        self.last_target = None;
         if !self.host.is_null() {
             unsafe { ShowWindow(self.host, SW_HIDE); }
         }
@@ -314,6 +363,7 @@ impl Preview {
         self.events.take();
         self.player.take();
         self.path = None;
+        self.last_target = None;
         self.ready = false;
         self.seeking = false;
         self.stopping = false;
@@ -335,5 +385,88 @@ impl Drop for Preview {
             while events.recv_blocking().is_ok() {}
         }
         self.finish_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_request, queue_latest, Request};
+    use gio::prelude::FileExt;
+    use std::path::Path;
+
+    fn target(seconds: f64) -> Request {
+        normalize_request("preview clip.mp4", seconds).expect("ordinary local path")
+    }
+
+    #[test]
+    fn normalize_rejects_remote_nul_and_nonfinite_inputs() {
+        for path in ["https://example.com/clip.mp4", "rtsp://example.com/clip", "clip\0.mp4", "file:///C:/clip%00.mp4"] {
+            assert!(normalize_request(path, 1.0).is_none(), "{path:?}");
+        }
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(normalize_request("clip.mp4", seconds).is_none());
+        }
+    }
+
+    #[test]
+    fn normalize_clamps_time_and_makes_paths_absolute() {
+        let relative = target(-1.0);
+        assert_eq!(relative.seconds, 0.0);
+        assert!(Path::new(&relative.path).is_absolute());
+        assert_eq!(normalize_request(&relative.path, -0.0), Some(relative));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_decodes_file_uri_and_preserves_drive_paths() {
+        // No file needs to exist: normalization must precede the is_file check.
+        let path = r"C:\Videos\preview clip #1.mp4";
+        let uri = gio::File::for_path(path).uri();
+        assert!(uri.contains("%20"));
+        assert!(uri.contains("%23"));
+        let ordinary = normalize_request(path, 12.5).expect("drive path");
+        assert_eq!(ordinary.path, path);
+        assert_eq!(normalize_request(uri.as_str(), 12.5), Some(ordinary));
+
+        let mut pending = None;
+        let mut last = None;
+        queue_latest(&mut pending, &mut last, normalize_request(path, 12.5).unwrap());
+        pending.take();
+        queue_latest(&mut pending, &mut last, normalize_request(uri.as_str(), 12.5).unwrap());
+        assert!(pending.is_none(), "URI and filename spellings share the same target");
+    }
+
+    #[test]
+    fn unchanged_normalized_target_stays_consumed_until_reset() {
+        let mut pending = None;
+        let mut last = None;
+        queue_latest(&mut pending, &mut last, target(-1.0));
+        assert_eq!(pending.take(), Some(target(0.0)));
+        for seconds in [0.0, -0.0, -10.0] {
+            queue_latest(&mut pending, &mut last, target(seconds));
+            assert!(pending.is_none(), "an unchanged target must not seek every tick");
+        }
+        last = None; // hide, a failed seek/load, or teardown permits a retry.
+        queue_latest(&mut pending, &mut last, target(0.0));
+        assert_eq!(pending, Some(target(0.0)));
+    }
+
+    #[test]
+    fn latest_target_replaces_pending_and_canceled_target_can_retry() {
+        let mut pending = None;
+        let mut last = None;
+        queue_latest(&mut pending, &mut last, target(1.0));
+        queue_latest(&mut pending, &mut last, target(2.0));
+        queue_latest(&mut pending, &mut last, target(2.0));
+        assert_eq!(pending, Some(target(2.0)));
+        queue_latest(&mut pending, &mut last, target(1.0));
+        assert_eq!(pending, Some(target(1.0)));
+        pending = None; // hide cancels pending work as well as the last target.
+        last = None;
+        queue_latest(&mut pending, &mut last, target(1.0));
+        assert_eq!(pending, Some(target(1.0)));
+        let other = normalize_request("other clip.mp4", 1.0).unwrap();
+        queue_latest(&mut pending, &mut last, other.clone());
+        assert_eq!(pending, Some(other));
     }
 }
