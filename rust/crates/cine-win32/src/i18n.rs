@@ -11,7 +11,14 @@ pub fn initialize(root: &Path) {
     // GNU libintl honors LANGUAGE after locale initialization. Retain an
     // explicitly chosen environment language, including colon fallback lists.
     if std::env::var_os("LANGUAGE").is_none() { std::env::set_var("LANGUAGE", &language); }
-    let _ = gettextrs::setlocale(gettextrs::LocaleCategory::LcAll, "");
+    // gettext-rs uses POSIX LC_ALL=6 and plain CRT setlocale. Windows uses
+    // LC_ALL=0; GNU libintl's wrapper also initializes its message locale.
+    // gettext-system already links the GNU intl import library.
+    #[link(name = "intl")]
+    unsafe extern "C" {
+        fn libintl_setlocale(category: i32, locale: *const i8) -> *mut i8;
+    }
+    unsafe { libintl_setlocale(0, b"\0".as_ptr().cast()); }
     let _ = gettextrs::bindtextdomain("cine", root);
     let _ = gettextrs::bind_textdomain_codeset("cine", "UTF-8");
     let _ = gettextrs::textdomain("cine");
