@@ -457,12 +457,18 @@ unsafe fn draw_item(data: &PopupData, item: &MenuItem, draw: &DRAWITEMSTRUCT) {
     let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let reading = if rtl { DT_RIGHT | DT_RTLREADING } else { DT_LEFT };
     let prefix = if draw.itemState & ODS_NOACCEL != 0 { DT_HIDEPREFIX } else { 0 };
-    DrawTextW(draw.hDC, item.label.as_ptr(), item.label.len() as i32,
-        &mut label_rect, flags | reading | prefix);
+    // DrawTextW probes the pointer even with a zero character count on Windows.
+    // An empty Vec has only a dangling sentinel pointer, so never pass it to GDI.
+    if !item.label.is_empty() {
+        DrawTextW(draw.hDC, item.label.as_ptr(), item.label.len() as i32,
+            &mut label_rect, flags | reading | prefix);
+    }
     // Shortcut strings are literal (an ampersand is never a mnemonic) and
     // retain their original ordering, e.g. Ctrl+Shift+O in an RTL menu.
-    DrawTextW(draw.hDC, item.shortcut.as_ptr(), item.shortcut.len() as i32,
-        &mut shortcut_rect, flags | DT_NOPREFIX | if rtl { DT_LEFT } else { DT_RIGHT });
+    if !item.shortcut.is_empty() {
+        DrawTextW(draw.hDC, item.shortcut.as_ptr(), item.shortcut.len() as i32,
+            &mut shortcut_rect, flags | DT_NOPREFIX | if rtl { DT_LEFT } else { DT_RIGHT });
+    }
     if draw.itemState & ODS_CHECKED != 0 {
         SelectObject(draw.hDC, if disabled { data.disabled_check.0 } else { data.check.0 });
         let cx = (check_rect.left + check_rect.right) / 2;

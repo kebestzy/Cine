@@ -67,6 +67,8 @@ Built `48a9774` passed thumbnail lifecycle, Save/New Window/restore/Clear, and i
 
 The system color chooser can report an original child extending beyond its initial client width. The opacity extension measured that minimum but failed to include it in the requested width, causing immediate cancellation. The corrected width includes the measured minimum before applying the work-area limit. This correction still needs built chooser acceptance.
 
+The first built dark-menu run (`545bb43`) crashed during item drawing. A direct Windows API probe reproduced the access violation when `DrawTextW` receives the dangling sentinel pointer of an empty UTF-16 vector, even with a zero length. Menu drawing now skips empty label/shortcut vectors before calling GDI. This requires new built menu acceptance; the prior green build alone did not expose it.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.
