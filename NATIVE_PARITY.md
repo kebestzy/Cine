@@ -55,7 +55,9 @@ All four workflows succeeded for `f23c376`, including native run `48952249884`. 
 
 Follow-up source corrections remove blanket preference reapplication, persist committed settings immediately, complete initial subtitle-background styling, preserve explicit New Window session semantics, enable/disable restoration after explicit Save/Clear, and give thumbnails hardware policy, URI normalization and unchanged-target deduplication. These corrections require their own successful build and runtime acceptance. Narrow seek-thumb painting also needs a new capture after deferred redraw changes.
 
-Detailed GTK sheet/widget appearance, alpha color picking, menu styling, transitions, mixed DPI and accessibility still require acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
+Follow-up build `6454fd7` (native run `48954343642`, all four workflows green) passed all 17 feature checks, including the newly reproduced loop/subtitle-scale preservation regression. Seven dialogs and Unicode URL checks passed again; the narrow seek thumb now retains its circular custom rendering. A sandbox file-URI thumbnail was visible at the intended size, released its HWND after idle teardown, recreated, and drained on owner close. The session test then reproduced a separate issue: closing an explicit empty new window overwrote the saved session. The next correction retains explicit saved-session ownership and writes watch-later only for that same playlist or the save-position preference, matching Python GTK. New Window also retains an explicitly selected file profile. These source corrections need a new build.
+
+The next source revision also adds an opacity slider to the existing system RGB chooser, preserving Cancel and the full #AARRGGBB value. It does not establish GTK color-dialog visual parity. Detailed GTK sheet/widget appearance, menu styling, transitions, mixed DPI and accessibility still require acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
 
 ## Source discrepancies to track
 

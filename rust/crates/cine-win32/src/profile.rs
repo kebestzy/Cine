@@ -184,6 +184,14 @@ impl Profile {
         save_session(&self.session_path(), playlist).map_err(|error| error.to_string())
     }
 
+    /// An unrelated or empty window must not overwrite an explicitly saved
+    /// session. Like GTK, only that same playlist receives session watch-later.
+    pub fn matches_saved_session(&self, playlist: &Value) -> bool {
+        let Some(items) = playlist.as_array() else { return false; };
+        let current: Vec<_> = items.iter().filter_map(|item|item["filename"].as_str()).collect();
+        !current.is_empty() && self.restore_session().is_ok_and(|saved| saved == current)
+    }
+
     pub fn clear_session(&self) -> Result<(), String> {
         self.save_session(&Value::Null)
     }
@@ -340,6 +348,9 @@ mod tests {
         assert_eq!(first.live_options("hwdec", Some(&drivers))[0].1, "no,d3d11va");
         first.save_session(&json!([{"filename":"movie.mkv"}])).unwrap();
         assert_eq!(first.restore_session().unwrap(), vec!["movie.mkv"]);
+        assert!(first.matches_saved_session(&json!([{"filename":"movie.mkv"}])));
+        assert!(!first.matches_saved_session(&json!([])));
+        assert!(!first.matches_saved_session(&json!([{"filename":"other.mkv"}])));
         assert!(second.restore_session().unwrap().is_empty());
         first.clear_session().unwrap();
         assert!(first.restore_session().unwrap().is_empty());

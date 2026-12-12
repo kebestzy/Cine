@@ -10,6 +10,7 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader:
 use crate::i18n::tr;
 use crate::paint::Painter;
 mod visual;
+mod color;
 use visual::dispatch_event;
 
 #[derive(Clone, Copy, Debug)]
