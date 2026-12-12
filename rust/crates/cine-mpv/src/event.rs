@@ -8,6 +8,11 @@ pub enum Event {
     Property { name: String, value: Value },
     Log(String),
     FileLoaded,
+    /// Native file lifecycle identity, copied before the next mpv_wait_event.
+    StartFile { playlist_entry_id: i64 },
+    /// Worker snapshot at FileLoaded. Path/title are read before another event
+    /// is consumed, so frontends need not attribute stale observer properties.
+    LoadedMedia { playlist_entry_id: Option<i64>, path: String, title: String },
     /// Shutdown has started. Release the renderer on its GL context; receiver
     /// closure after draining queued events acknowledges completed core teardown.
     Shutdown,
@@ -52,6 +57,11 @@ pub(crate) unsafe fn decode(event: &ffi::MpvEvent) -> Result<Option<Event>, Stri
                     .ok_or("null mpv log event")?;
                 Ok(Some(Event::Log(format!("[{}] {}: {}", property::text(log.prefix),
                     property::text(log.level), property::text(log.text).trim_end()))))
+            }
+            ffi::EVENT_START_FILE => {
+                let start = event.data.cast::<ffi::EventStartFile>().as_ref()
+                    .ok_or("null mpv start-file event")?;
+                Ok(Some(Event::StartFile { playlist_entry_id: start.playlist_entry_id }))
             }
             ffi::EVENT_FILE_LOADED => Ok(Some(Event::FileLoaded)),
             ffi::EVENT_END_FILE => {

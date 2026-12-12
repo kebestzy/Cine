@@ -47,6 +47,18 @@ fn event_property_copies_name_and_node() {
 }
 
 #[test]
+fn start_file_copies_playlist_identity_and_rejects_null_payload() {
+    let mut start = ffi::EventStartFile { playlist_entry_id: 42 };
+    let mut raw = ffi::MpvEvent { event_id: ffi::EVENT_START_FILE, error: 0,
+        reply_userdata: 0, data: (&mut start as *mut ffi::EventStartFile).cast() };
+    let owned = unsafe { event::decode(&raw) }.unwrap();
+    start.playlist_entry_id = 99;
+    assert_eq!(owned, Some(Event::StartFile { playlist_entry_id: 42 }));
+    raw.data = ptr::null_mut();
+    assert!(unsafe { event::decode(&raw) }.unwrap_err().contains("null"));
+}
+
+#[test]
 fn unavailable_event_never_reads_invalid_data() {
     let name = CString::new("time-pos").unwrap();
     let mut data = ffi::EventProperty { name: name.as_ptr(), format: ffi::FORMAT_NONE, data: ptr::null_mut() };

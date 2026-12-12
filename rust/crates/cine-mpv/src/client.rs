@@ -460,9 +460,35 @@ fn snapshot(handle: *mut c_void, core: &Core, pending: &mut Pending, observed: &
     }
 }
 
+fn loaded_media(handle: *mut c_void, expected_id: Option<i64>) -> Option<Event> {
+    // Worker-only synchronous queries. This never blocks the UI thread, and
+    // node contents are freed even when decoding fails.
+    fn read(handle: *mut c_void, name: &[u8]) -> Option<serde_json::Value> {
+        let mut node = ffi::Node { u: ffi::NodeData { int64: 0 }, format: ffi::FORMAT_NONE };
+        let status = unsafe { ffi::mpv_get_property(handle, name.as_ptr().cast(), ffi::FORMAT_NODE, (&mut node as *mut ffi::Node).cast()) };
+        if status < 0 { return None; }
+        let result = unsafe { property::decode(&node) }.ok();
+        unsafe { ffi::mpv_free_node_contents(&mut node); }
+        result
+    }
+    let path = read(handle, b"path\0")?.as_str()?.to_owned();
+    if path.is_empty() { return None; }
+    let title = read(handle, b"media-title\0").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    let playlist = read(handle, b"playlist\0");
+    let entry = playlist.as_ref().and_then(|v| v.as_array())
+        .and_then(|entries| entries.iter().find(|entry| entry["playing"] == true || entry["current"] == true))?;
+    let playlist_entry_id = entry["id"].as_i64()?;
+    // Script/IPC commands can change the core during synchronous queries. A
+    // load must still have the identity reported by StartFile and the playlist
+    // filename must agree with the captured path; otherwise omit the snapshot.
+    if expected_id != Some(playlist_entry_id) || entry["filename"].as_str() != Some(path.as_str()) { return None; }
+    Some(Event::LoadedMedia { playlist_entry_id: Some(playlist_entry_id), path, title })
+}
+
 fn run(handle: *mut c_void, core: &Core, commands: &mpsc::Receiver<Control>, observed: &[CString]) {
     let mut pending = Pending::new();
     let mut native_shutdown = false;
+    let mut active_entry = None;
     loop {
         if core.events.is_closed() {
             core.close();
@@ -543,6 +569,14 @@ fn run(handle: *mut c_void, core: &Core, commands: &mpsc::Receiver<Control>, obs
                     }
                 }
                 _ => {}
+            }
+            if event.event_id == ffi::EVENT_START_FILE {
+                active_entry = unsafe { event.data.cast::<ffi::EventStartFile>().as_ref() }.map(|start| start.playlist_entry_id);
+            }
+            if event.event_id == ffi::EVENT_FILE_LOADED {
+                // Publish the captured identity first, retaining FileLoaded for
+                // existing frontends and preview completion behavior.
+                if let Some(media) = loaded_media(handle, active_entry) { core.emit(media); }
             }
             match unsafe { event::decode(event) } {
                 Ok(Some(event)) => core.emit(event),

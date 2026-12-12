@@ -196,6 +196,7 @@ impl CineWindow {
                     cine_mpv::Event::Error(error) => window.toast(&error),
                     cine_mpv::Event::Log(message) => crate::log(&message),
                     cine_mpv::Event::FileLoaded => window.record_history(),
+                    cine_mpv::Event::StartFile { .. } | cine_mpv::Event::LoadedMedia { .. } => {},
                     cine_mpv::Event::Shutdown => window.begin_close(),
                 }
             }

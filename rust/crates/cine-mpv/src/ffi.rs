@@ -19,6 +19,7 @@ pub const EVENT_LOG_MESSAGE: c_int = 2;
 pub const EVENT_GET_PROPERTY_REPLY: c_int = 3;
 pub const EVENT_SET_PROPERTY_REPLY: c_int = 4;
 pub const EVENT_COMMAND_REPLY: c_int = 5;
+pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_PROPERTY_CHANGE: c_int = 22;
@@ -83,6 +84,11 @@ pub struct EventLogMessage {
 }
 
 #[repr(C)]
+pub struct EventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+#[repr(C)]
 pub struct EventEndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -133,6 +139,8 @@ extern "C" {
     pub fn mpv_observe_property(handle: *mut c_void, userdata: u64, name: *const c_char, format: c_int) -> c_int;
     pub fn mpv_command_async(handle: *mut c_void, userdata: u64, args: *const *const c_char) -> c_int;
     pub fn mpv_set_property_async(handle: *mut c_void, userdata: u64, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    pub fn mpv_get_property(handle: *mut c_void, name: *const c_char, format: c_int, data: *mut c_void) -> c_int;
+    pub fn mpv_free_node_contents(node: *mut Node);
     pub fn mpv_get_property_async(handle: *mut c_void, userdata: u64, name: *const c_char, format: c_int) -> c_int;
     pub fn mpv_wait_event(handle: *mut c_void, timeout: c_double) -> *mut MpvEvent;
     pub fn mpv_render_context_create(result: *mut *mut c_void, handle: *mut c_void, params: *mut RenderParam) -> c_int;

@@ -146,6 +146,8 @@ impl Preview {
         for _ in 0..EVENT_BUDGET {
             let Some(events) = self.events.as_ref() else { break };
             match events.try_recv() {
+                Ok(Event::StartFile { .. }) => {}
+                Ok(Event::LoadedMedia { .. }) => {}
                 Ok(Event::Shutdown) => self.stop(),
                 Ok(Event::FileLoaded) if !self.stopping => {
                     self.ready = true;

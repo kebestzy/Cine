@@ -8,6 +8,9 @@ use gio::prelude::*;
 use serde_json::{json, Value};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::{*, Dialogs::*}, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}};
 use crate::i18n::tr;
+use crate::paint::Painter;
+mod visual;
+use visual::dispatch_event;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kind { Playlist, History, Preferences, Options, Url { append: bool }, Shortcuts, About }
@@ -28,6 +31,11 @@ const CLASS: &str = "Cine.Native.Dialogs.v1";
 const BG: u32 = 0x00060505; // COLORREF: #050506
 const FG: u32 = 0x00e5e5e5;
 const LIST: usize = 100;
+const HEADER_ADD: usize = 90;
+const HEADER_SEARCH: usize = 91;
+const EMPTY: usize = 92;
+const FIELD_LABEL: usize = 6000;
+const FIELD_HELP: usize = 7000;
 const SEARCH: usize = 101;
 const STATUS: usize = 102;
 const PLAY: usize = 110;
@@ -77,7 +85,9 @@ enum FieldType { Bool, Number { min:f64, max:f64, step:f64 }, Text, Choice(Vec<S
 #[derive(Clone)]
 struct Field { key: &'static str, kind: FieldType, setting: bool, default: Value, value: Value }
 struct Control { hwnd: HWND, id:usize, x:i32, y:i32, w:i32, h:i32, stretch:bool, bottom:bool }
-enum Event { Command(usize,u16), Resize, Scroll(u16), Wheel(i16), Refresh, Tick, Close, Drop(HDROP), UrlDialog }
+enum Event { Command(usize,u16), Resize, Scroll(u16), Wheel(i16), Refresh, Tick, Close, Drop(HDROP), UrlDialog, Pointer(u32,i32,i32), Context(i32,i32), AddMenu }
+#[derive(Clone)]
+struct DragRow { id:Option<i64>, path:String, index:usize, x:i32, y:i32, target:usize, active:bool }
 struct PlaylistRow { index:usize, id:Option<i64>, path:String, title:String, playing:bool }
 struct Dialog {
     hwnd: HWND, owner: HWND, pointer: *const RefCell<Dialog>, snapshot: Snapshot, kind:Kind,
@@ -85,6 +95,7 @@ struct Dialog {
     scroll:i32, content_height:i32, dpi:i32, playlist:Vec<PlaylistRow>, rows:Vec<Option<usize>>,
     history:Vec<cine_core::HistoryEntry>, history_rx:Option<mpsc::Receiver<Result<Vec<cine_core::HistoryEntry>,String>>>,
     all:bool, closed:bool, ready:bool,
+    painter:Option<Painter>, groups:Vec<(i32,i32)>, drag:Option<DragRow>, search_open:bool,
 }
 impl Drop for Dialog { fn drop(&mut self) { unsafe { if !self.font.is_null() {DeleteObject(self.font);} if !self.brush.is_null() {DeleteObject(self.brush);} } } }
 struct OwnerGuard { owner:HWND, enabled:bool, focus:HWND }
@@ -107,11 +118,11 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     let dpi=if owner.is_null() {96} else {GetDpiForWindow(owner).max(96)} as i32;
     let brush=CreateSolidBrush(BG);
     let font=CreateFontW(-16*dpi/96,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,DEFAULT_PITCH as u32,wide("Segoe UI").as_ptr());
-    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false }));
+    let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),drag:None,search_open:false }));
     let pointer=&*state as *const RefCell<Dialog>;
     state.get_mut().pointer=pointer;
     let title=match kind {Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{..}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
-    let (width,height)=match kind {Kind::Url{..}=>(570,230),Kind::About=>(560,420),Kind::Playlist|Kind::History|Kind::Shortcuts=>(760,640),_=>(710,700)};
+    let (width,height)=match kind {Kind::Url{..}=>(514,250),Kind::About=>(514,420),Kind::Playlist=>(610,640),Kind::History=>(514,640),Kind::Shortcuts=>(660,640),Kind::Options=>(470,690),Kind::Preferences=>(550,700)};
     let mut area:RECT=zeroed();
     let monitor=MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST);
     let mut monitor_info:MONITORINFO=zeroed();monitor_info.cbSize=size_of::<MONITORINFO>() as u32;
@@ -122,7 +133,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     if !owner.is_null() {GetWindowRect(owner,&mut parent_rect);}
     let x=(parent_rect.left+(parent_rect.right-parent_rect.left-w)/2).clamp(area.left,(area.right-w).max(area.left));
     let y=(parent_rect.top+(parent_rect.bottom-parent_rect.top-h)/2).clamp(area.top,(area.bottom-h).max(area.top));
-    let hwnd=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT,class.as_ptr(),wide(&tr(title)).as_ptr(),WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN|WS_VSCROLL,x,y,w,h,owner,null_mut(),instance,pointer.cast());
+    let hwnd=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT|if crate::i18n::is_rtl(){WS_EX_LAYOUTRTL|WS_EX_RTLREADING}else{0},class.as_ptr(),wide(&tr(title)).as_ptr(),WS_OVERLAPPED|WS_SYSMENU|WS_THICKFRAME|WS_CLIPCHILDREN|WS_VSCROLL,x,y,w,h,owner,null_mut(),instance,pointer.cast());
     if hwnd.is_null() {return Vec::new();}
     state.get_mut().hwnd=hwnd;
     // DWM's immersive dark attribute is available independently of visual styles.
@@ -146,7 +157,8 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
         let mut msg:MSG=zeroed();let result=GetMessageW(&mut msg,null_mut(),0,0);
         if result<=0 {if result==0 {quit=Some(msg.wParam as i32);}break;}
         let belongs=msg.hwnd==hwnd || IsChild(hwnd,msg.hwnd)!=0;
-        if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE as usize { state.borrow_mut().closed=true; }
+            if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_F as usize && GetKeyState(VK_CONTROL as i32)<0 && matches!(kind,Kind::Playlist){state.borrow().events.borrow_mut().push_back(Event::Command(HEADER_SEARCH,0));}
+        else if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE as usize { let mut d=state.borrow_mut();if d.drag.take().is_some() {ReleaseCapture();InvalidateRect(d.item(LIST),null(),0);}else if d.search_open {d.search_open=false;d.set_text(SEARCH,"");d.layout();}else{d.closed=true;} }
         else if belongs && msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN as usize && (matches!(kind,Kind::Url{..}) || msg.hwnd==state.borrow().item(LIST)) {
             state.borrow().events.borrow_mut().push_back(Event::Command(if matches!(kind,Kind::Url{..}) {ACCEPT}else{PLAY},0));
         } else if IsDialogMessageW(hwnd,&msg)==0 {TranslateMessage(&msg);DispatchMessageW(&msg);}
@@ -155,12 +167,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
         loop {
             let event={let d=state.borrow();let event=d.events.borrow_mut().pop_front();event};
             let Some(event)=event else {break;};
-            if matches!(event,Event::UrlDialog) {
-                let snapshot=state.borrow().snapshot.clone();
-                let actions=show(hwnd,Kind::Url{append:true},&snapshot);
-                let mut d=state.borrow_mut();
-                for action in actions {if let Action::Open(paths,append)=action {d.open_live(&paths,append);}else{d.actions.push(action);}}
-            } else {state.borrow_mut().handle(event);}
+            dispatch_event(&state,event);
         }
         // Keep keyboard navigation visible in the long preferences/options form.
         let focus=GetFocus();
@@ -183,9 +190,13 @@ unsafe extern "system" fn window_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
     if msg==WM_NCCREATE {let create=&*(lp as *const CREATESTRUCTW);SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize);}
     let pointer=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const RefCell<Dialog>;
     if !pointer.is_null() {
+        if msg==WM_DRAWITEM {if let Ok(mut d)=(*pointer).try_borrow_mut(){return d.draw_item(&*(lp as *const DRAWITEMSTRUCT));}}
+        if msg==WM_PAINT {if let Ok(mut d)=(*pointer).try_borrow_mut(){d.paint_surface();return 0;}}
+        if msg==WM_GETMINMAXINFO {let limits=&mut *(lp as *mut MINMAXINFO);let dpi=GetDpiForWindow(hwnd).max(96) as i32;limits.ptMinTrackSize=POINT{x:352*dpi/96,y:260*dpi/96};return 0;}
+        if msg==WM_NCHITTEST {let hit=DefWindowProcW(hwnd,msg,wp,lp);if hit==HTCLIENT as isize {let mut p=POINT{x:(lp as u16) as i16 as i32,y:((lp>>16) as u16) as i16 as i32};ScreenToClient(hwnd,&mut p);let dpi=GetDpiForWindow(hwnd).max(96) as i32;if p.y<50*dpi/96 {return HTCAPTION as isize;}}return hit;}
         if matches!(msg,WM_CTLCOLORSTATIC|WM_CTLCOLOREDIT|WM_CTLCOLORLISTBOX|WM_CTLCOLORBTN|WM_ERASEBKGND) {
             let brush=GetPropW(hwnd,wide("Cine.Dialog.Brush").as_ptr()) as HBRUSH;
-            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {let mut r=zeroed();GetClientRect(hwnd,&mut r);FillRect(dc,&r,brush);return 1;}SetTextColor(dc,FG);SetBkColor(dc,BG);return brush as isize;}
+            if !brush.is_null() {let dc=wp as HDC;if msg==WM_ERASEBKGND {return 1;}SetTextColor(dc,FG);SetBkMode(dc,TRANSPARENT as i32);return brush as isize;}
         }
         let event=match msg {WM_COMMAND=>Some(Event::Command(wp&0xffff,((wp>>16)&0xffff) as u16)),WM_SIZE=>Some(Event::Resize),WM_VSCROLL=>Some(Event::Scroll((wp&0xffff) as u16)),WM_MOUSEWHEEL=>Some(Event::Wheel(((wp>>16)&0xffff) as i16)),WM_TIMER=>Some(Event::Tick),WM_CLOSE=>Some(Event::Close),WM_DROPFILES=>Some(Event::Drop(wp as HDROP)),_=>None};
         if let Some(event)=event {let queue=GetPropW(hwnd,wide("Cine.Dialog.Queue").as_ptr()) as *const RefCell<VecDeque<Event>>;if let Some(queue)=queue.as_ref() {queue.borrow_mut().push_back(event);}return 0;}
@@ -196,14 +207,15 @@ unsafe extern "system" fn window_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LR
 impl Dialog {
     fn item(&self,id:usize)->HWND {self.controls.iter().find(|c|c.id==id).map(|c|c.hwnd).unwrap_or(null_mut())}
     unsafe fn control(&mut self,class:&str,text:&str,id:usize,style:u32,x:i32,y:i32,w:i32,h:i32,stretch:bool)->Result<HWND,String> {
-        let hwnd=CreateWindowExW(if class=="EDIT" {WS_EX_CLIENTEDGE}else{0},wide(class).as_ptr(),wide(&tr(text)).as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,self.hwnd,id as HMENU,GetModuleHandleW(null()),null());
+        let child_ex=if class=="EDIT"{WS_EX_CLIENTEDGE|if id==URL{WS_EX_NOINHERITLAYOUT}else{0}}else{0};
+        let hwnd=CreateWindowExW(child_ex,wide(class).as_ptr(),wide(&tr(text)).as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,self.hwnd,id as HMENU,GetModuleHandleW(null()),null());
         if hwnd.is_null() {return Err(format!("Could not create {}: {}",text,GetLastError()));}
         SendMessageW(hwnd,WM_SETFONT,self.font as usize,0);
         if class!="STATIC" {SetWindowTheme(hwnd,wide("DarkMode_Explorer").as_ptr(),null());}
         self.controls.push(Control {hwnd,id,x,y,w,h,stretch,bottom:false});Ok(hwnd)
     }
     unsafe fn label(&mut self,text:&str,x:i32,y:i32,w:i32,h:i32)->Result<(),String> {self.control("STATIC",text,0,0,x,y,w,h,false)?;Ok(())}
-    unsafe fn button(&mut self,text:&str,id:usize,x:i32,y:i32,w:i32)->Result<(),String> {self.control("BUTTON",text,id,WS_TABSTOP|BS_PUSHBUTTON as u32,x,y,w,30,false)?;Ok(())}
+    unsafe fn button(&mut self,text:&str,id:usize,x:i32,y:i32,w:i32)->Result<(),String> {let h=self.control("BUTTON",text,id,WS_TABSTOP|BS_OWNERDRAW as u32,x,y,w,34,false)?;SetPropW(h,wide("CineSurface").as_ptr(),4usize as HANDLE);Ok(())}
     unsafe fn text(&self,id:usize)->String {let h=self.item(id);let n=GetWindowTextLengthW(h).clamp(0,65535) as usize;let mut v=vec![0u16;n+1];let len=GetWindowTextW(h,v.as_mut_ptr(),v.len() as i32).max(0) as usize;String::from_utf16_lossy(&v[..len])}
     unsafe fn set_text(&self,id:usize,s:&str) {SetWindowTextW(self.item(id),wide(s).as_ptr());}
     unsafe fn status(&self,s:&str) {self.set_text(STATUS,s);}
@@ -214,21 +226,23 @@ impl Dialog {
         match self.kind {
             Kind::Playlist|Kind::History=> {
                 if matches!(self.kind,Kind::Playlist) {
-                    self.label("Search",18,19,60,25)?;self.control("EDIT","",SEARCH,WS_TABSTOP|ES_AUTOHSCROLL as u32,80,16,610,30,true)?;
-                    for (text,id,x,w) in [("Add Files",ADD_FILES,18,100),("Add Folder",ADD_FOLDER,126,110),("Add URL",ADD_URL,244,100),("Save Playlist",EXPORT,352,130)] {self.button(text,id,x,58,w)?;}
+                    self.button("Add",HEADER_ADD,14,9,34)?;
+                    self.button("Search",HEADER_SEARCH,52,9,34)?;
+                    self.button("Save Playlist",EXPORT,90,9,34)?;
+                    self.control("EDIT","",SEARCH,WS_TABSTOP|ES_AUTOHSCROLL as u32,18,56,574,32,true)?;
+                    SendMessageW(self.item(SEARCH),EM_SETCUEBANNER,0,wide(&tr("Search…")).as_ptr() as isize);
                     DragAcceptFiles(self.hwnd,1);
-                } else {self.button("Clear All",CLEAR,18,18,110)?;self.button("Load All",LOAD_ALL,138,18,160)?;self.read_history();}
-                let top=if matches!(self.kind,Kind::Playlist) {102}else{66};
-                self.control("LISTBOX","",LIST,WS_TABSTOP|WS_VSCROLL|WS_HSCROLL|LBS_NOTIFY as u32|LBS_NOINTEGRALHEIGHT as u32,18,top,672,360,true)?;
-                let y=top+374;
-                self.button("Play",PLAY,18,y,70)?;self.button("Remove",REMOVE,96,y,100)?;
-                self.button("Open Item Location",LOCATION,204,y,180)?;
-                if matches!(self.kind,Kind::Playlist) {self.button("Move Up",UP,392,y,110)?;self.button("Move Down",DOWN,510,y,130)?;self.refresh_playlist();}
-                self.content_height=y+44;
-                if matches!(self.kind,Kind::History) {EnableWindow(self.item(LIST),0);EnableWindow(self.item(CLEAR),0);EnableWindow(self.item(LOAD_ALL),0);self.selection_changed();}
+                }else{self.button("Clear All",CLEAR,14,9,34)?;self.read_history();}
+                let list=self.control("LISTBOX","",LIST,WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY as u32|LBS_NOINTEGRALHEIGHT as u32|LBS_OWNERDRAWFIXED as u32|LBS_HASSTRINGS as u32,12,58,586,420,true)?;
+                SendMessageW(list,LB_SETITEMHEIGHT,0,48*self.dpi as isize/96);
+                SetWindowSubclass(list,Some(visual::list_proc),1,self.pointer as usize);
+                self.button("",EMPTY,18,130,400)?;
+                EnableWindow(self.item(EMPTY),0);
+                if matches!(self.kind,Kind::History){self.button("Load All",LOAD_ALL,18,500,160)?;EnableWindow(list,0);EnableWindow(self.item(CLEAR),0);}
+                self.content_height=558;
             }
             Kind::Preferences=>self.preferences()?,Kind::Options=>self.options()?,
-            Kind::Url{..}=> {self.label("URL",18,22,90,24)?;let h=self.control("EDIT","",URL,WS_TABSTOP|ES_AUTOHSCROLL as u32,18,54,672,32,true)?;SendMessageW(h,EM_SETCUEBANNER,0,wide("https://").as_ptr() as isize);self.button("Open",ACCEPT,18,103,100)?;EnableWindow(self.item(ACCEPT),0);self.content_height=148;}
+            Kind::Url{..}=> {self.label("URL",18,68,90,24)?;let h=self.control("EDIT","",URL,WS_TABSTOP|ES_AUTOHSCROLL as u32,18,98,672,32,true)?;SendMessageW(h,EM_SETCUEBANNER,0,wide("https://").as_ptr() as isize);self.button("Open",ACCEPT,18,145,100)?;EnableWindow(self.item(ACCEPT),0);self.content_height=190;}
             Kind::Shortcuts=>self.shortcuts()?,
             Kind::About=> {
                 self.label("Cine",24,26,640,36)?;
@@ -242,25 +256,14 @@ impl Dialog {
         self.control("STATIC","",STATUS,0,18,self.content_height,672,36,true)?;
         self.content_height+=48;
         self.button(if matches!(self.kind,Kind::Url{..}) {"Cancel"}else{"Close"},CLOSE,18,0,100)?;
-        if let Some(c)=self.controls.last_mut() {c.bottom=true;}
+        if let Some(c)=self.controls.last_mut() {c.bottom=!matches!(self.kind,Kind::Playlist|Kind::History);}
         if matches!(self.kind,Kind::History) {self.status(&tr("Loading…"));}else if matches!(self.kind,Kind::Playlist) {self.refresh_playlist();}
+self.sync_resets();self.empty_state();
         Ok(())
     }
     unsafe fn layout(&mut self) {
         let mut r:RECT=zeroed();GetClientRect(self.hwnd,&mut r);
-        let scale=|n:i32|n*self.dpi/96;
-        let cw=r.right*96/self.dpi;let ch=r.bottom*96/self.dpi;
-        let viewport=(ch-62).max(1);
-        if matches!(self.kind,Kind::Playlist|Kind::History) {
-            let top=if matches!(self.kind,Kind::Playlist) {102}else{66};let list_h=(viewport-top-100).max(120);
-            for c in &mut self.controls {if c.id==LIST {c.h=list_h;} else if matches!(c.id,PLAY|REMOVE|LOCATION|UP|DOWN) {c.y=top+list_h+12;}}
-            self.content_height=top+list_h+90;
-            if let Some(c)=self.controls.iter_mut().find(|c|c.id==STATUS) {c.y=top+list_h+50;}
-        }
-        let max=(self.content_height-viewport).max(0);self.scroll=self.scroll.clamp(0,max);
-        let info=SCROLLINFO {cbSize:size_of::<SCROLLINFO>() as u32,fMask:SIF_RANGE|SIF_PAGE|SIF_POS,nMin:0,nMax:self.content_height-1,nPage:viewport as u32,nPos:self.scroll,nTrackPos:0};
-        SetScrollInfo(self.hwnd,SB_VERT,&info,1);
-        for c in &self.controls {let y=if c.bottom {ch-46}else{c.y-self.scroll};let w=if c.stretch {(cw-c.x-18).max(80)}else{c.w};MoveWindow(c.hwnd,scale(c.x),scale(y),scale(w),scale(c.h),1);}
+        self.arrange(r.right*96/self.dpi,r.bottom*96/self.dpi);
         InvalidateRect(self.hwnd,null(),1);
     }
     unsafe fn reveal_focus(&mut self,focus:HWND) {
@@ -270,19 +273,19 @@ impl Dialog {
         if next!=self.scroll {self.scroll=next;self.layout();}
     }
     unsafe fn add_field(&mut self,key:&'static str,label:&str,kind:FieldType,setting:bool,default:Value,y:i32)->Result<(),String> {
-        let value=if setting {let v=self.snapshot.settings.value(key);if let Some(b)=v.get::<bool>() {json!(b)}else if let Some(n)=v.get::<i32>() {json!(n)}else if let Some(n)=v.get::<f64>() {json!(n)}else {json!(v.str().unwrap_or(""))}}else{let v=self.value(key);if v.is_null() {default.clone()}else{v}};
+        let value=if setting {let v=self.snapshot.settings.value(key);if let Some(b)=v.get::<bool>() {json!(b)}else if let Some(n)=v.get::<i32>() {json!(n)}else if let Some(n)=v.get::<u32>() {json!(n)}else if let Some(n)=v.get::<f64>() {json!(n)}else {json!(v.str().unwrap_or(""))}}else{let v=self.value(key);if v.is_null() {default.clone()}else{v}};
         let n=self.fields.len();let id=FIRST_FIELD+n;
         match &kind {
-            FieldType::Bool=> {let h=self.control("BUTTON",label,id,WS_TABSTOP|BS_AUTOCHECKBOX as u32,18,y,540,30,false)?;SendMessageW(h,BM_SETCHECK,if value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);}
+            FieldType::Bool=> {let h=self.control("BUTTON",label,id,WS_TABSTOP|BS_OWNERDRAW as u32,18,y,540,42,false)?;SendMessageW(h,BM_SETCHECK,if value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);}
             FieldType::Choice(choices)=> {
-                self.label(label,18,y+5,280,28)?;
+                self.control("STATIC",label,FIELD_LABEL+n,0,18,y+5,280,28,false)?;
                 let h=self.control("COMBOBOX","",id,WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST as u32,304,y,250,300,false)?;
                 for s in choices {SendMessageW(h,CB_ADDSTRING,0,wide(&tr(s)).as_ptr() as isize);}
                 let selected=if key=="loop-state" {match value.as_str().unwrap_or("off") {"playlist"=>1,"file"=>2,_=>0}}else if key=="video-aspect-override" {RATIO_VALUES.iter().position(|r|(*r-numeric(&value,-1.0)).abs()<0.001).unwrap_or(0)}else if key=="video-crop" {value.as_str().and_then(|s|s.split_once('x')).and_then(|(w,h)|Some(w.parse::<f64>().ok()?/h.split('+').next()?.parse::<f64>().ok()?)).and_then(|r|RATIO_VALUES.iter().position(|v|(*v-r).abs()<0.01)).unwrap_or(0)}else{value.as_u64().unwrap_or(0) as usize};
                 SendMessageW(h,CB_SETCURSEL,selected.min(choices.len().saturating_sub(1)),0);
             }
             _=> {
-                self.label(label,18,y+5,280,28)?;
+                self.control("STATIC",label,FIELD_LABEL+n,0,18,y+5,280,28,false)?;
                 let text=value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string());
                 self.control("EDIT","",id,WS_TABSTOP|ES_AUTOHSCROLL as u32,304,y,if matches!(kind,FieldType::Number{..}) {138}else{250},30,false)?;
                 // Values are data and must never go through gettext.
@@ -291,41 +294,51 @@ impl Dialog {
                 if matches!(kind,FieldType::Color|FieldType::Font) {self.button("Choose…",PICK_FIELD+n,562,y,112)?;}
             }
         }
-        if !matches!(kind,FieldType::Color|FieldType::Font) {self.button("Reset",RESET_FIELD+n,562,y,112)?;}
+        if !setting || matches!(key,"subtitle-color"|"subtitle-font") {self.button("Reset",RESET_FIELD+n,562,y,34)?;}
         self.fields.push(Field {key,kind,setting,default,value});Ok(())
     }
     unsafe fn preferences(&mut self)->Result<(),String> {
-        let mut y=18;
-        for (key,label,default) in [("open-new-windows","Open New Window for New Files",true),("thumbnail-preview","Seek Bar Thumbnail",false),("normalize-volume","Normalize Volume",false),("auto-window-resize","Auto Window Resize",true),("graphics-offload","Graphics Offload",false),("hwdec","Hardware Acceleration",true),("save-session","Restore Saved Session",false),("save-video-position","Save Video Position on Close",false)] {self.add_field(key,label,FieldType::Bool,true,json!(default),y)?;y+=44;}
-        y+=14;
+        self.sync_preferences();
+        let mut y=68;let top=y;
+        for (key,label,default,help) in [
+            ("open-new-windows","Open New Window for New Files",true,""),
+            ("thumbnail-preview","Seek Bar Thumbnail",false,""),
+            ("normalize-volume","Normalize Volume",false,""),
+            ("auto-window-resize","Auto Window Resize",true,"Adapt window size when changing videos"),
+            ("graphics-offload","Graphics Offload",false,"Reduces resource usage; disable if you encounter playback issues"),
+            ("hwdec","Hardware Acceleration",true,"Use GPU for video decoding when available"),
+            ("save-session","Restore Saved Session",false,"Pick up where you left off after saving from the menu"),
+            ("save-video-position","Save Video Position on Close",false,"Also save options like brightness, subtitle delay, etc."),
+        ] {let n=self.fields.len();self.add_field(key,label,FieldType::Bool,true,json!(default),y)?;if !help.is_empty(){self.control("STATIC",help,FIELD_HELP+n,0,32,y+32,420,36,true)?;}y+=if help.is_empty(){52}else{76};}
+        self.groups.push((top,y));y+=24;let top=y;
         for (key,label,kind,default) in [
             ("subtitle-color","Subtitle Color",FieldType::Color,json!("#ebebeb")),
             ("subtitle-font","Subtitle Font",FieldType::Font,json!("Segoe UI Semibold")),
             ("subtitle-scale","Subtitle Scale",FieldType::Number{min:0.1,max:3.0,step:0.05},json!(1.0)),
             ("subtitle-bg","Subtitle Background",FieldType::Bool,json!(false)),
             ("subtitle-bg-color","Subtitle Background",FieldType::Color,json!("#97000000")),
-            ("left-click","Primary Click",FieldType::Choice(vec!["Play/Pause".into(),"Focus/Play/Pause".into(),"Bypass".into()]),json!(2)),
-            ("right-click","Secondary Click",FieldType::Choice(vec!["Play/Pause".into(),"Context Menu".into(),"Bypass".into()]),json!(0)),
-            ("subtitle-languages","Preferred Subtitle Languages",FieldType::Text,json!("")),
-            ("audio-languages","Preferred Audio Languages",FieldType::Text,json!("")),
-            ("volume","Volume",FieldType::Number{min:0.0,max:150.0,step:1.0},json!(100)),
-            ("show-remaining","Show Remaining Time",FieldType::Bool,json!(false)),
-            ("is-maximized","Maximized Window",FieldType::Bool,json!(false)),
-            ("loop-state","Repeat",FieldType::Choice(vec!["Off".into(),"Playlist".into(),"File".into()]),json!("off")),
-        ] {self.add_field(key,label,kind,true,default,y)?;y+=44;}
-        self.button("Reset Subtitle Color",125,18,y+8,200)?;self.button("Reset Subtitle Font",126,230,y+8,200)?;
-        self.button("Open Config Folder",CONFIG,18,y+54,230)?;self.content_height=y+98;Ok(())
+        ]{self.add_field(key,label,kind,true,default,y)?;y+=54;}
+        self.groups.push((top,y));y+=24;let top=y;
+        for (key,label,choices,default) in [
+            ("left-click","Primary Click",vec!["Play/Pause".into(),"Focus/Play/Pause".into(),"Bypass".into()],2),
+            ("right-click","Secondary Click",vec!["Play/Pause".into(),"Context Menu".into(),"Bypass".into()],0),
+        ]{self.add_field(key,label,FieldType::Choice(choices),true,json!(default),y)?;y+=56;}
+        self.groups.push((top,y));y+=24;let top=y;
+        for (key,label) in [("subtitle-languages","Preferred Subtitle Languages"),("audio-languages","Preferred Audio Languages")]{self.add_field(key,label,FieldType::Text,true,json!(""),y)?;y+=76;}
+        self.groups.push((top,y));y+=24;
+        self.button("Open Config Folder",CONFIG,24,y,470)?;self.content_height=y+60;Ok(())
     }
     unsafe fn options(&mut self)->Result<(),String> {
-        self.button("Reset All",RESET_ALL,18,18,150)?;let mut y=66;
+        self.button("Reset All",RESET_ALL,18,58,420)?;let mut y=104;
         self.add_field("video-aspect-override","Aspect Ratio",FieldType::Choice(RATIOS.iter().map(|s|s.to_string()).collect()),false,json!(-1.0),y)?;y+=44;
         self.add_field("video-crop","Crop",FieldType::Choice(RATIOS.iter().map(|s|s.to_string()).collect()),false,json!(""),y)?;y+=44;
         self.label("Rotate",18,y+5,250,30)?;self.button("Rotate Left",130,304,y,120)?;self.button("Rotate Right",131,434,y,120)?;self.button("Reset",132,562,y,112)?;y+=44;
         self.label("Flip",18,y+5,250,30)?;self.button("Horizontal",133,304,y,120)?;self.button("Vertical",134,434,y,120)?;self.button("Reset",135,562,y,112)?;y+=44;
-        for (key,label,min,max,step,default) in [("video-zoom","Zoom",-3.0,3.0,0.05,0.0),("contrast","Contrast",-100.0,100.0,1.0,0.0),("brightness","Brightness",-100.0,100.0,1.0,0.0),("gamma","Gamma",-100.0,100.0,1.0,0.0),("saturation","Saturation",-100.0,100.0,1.0,0.0),("hue","Hue",-100.0,100.0,1.0,0.0),("sub-delay","Subtitle Delay",-999.9,999.9,0.1,0.0),("audio-delay","Audio Delay",-999.9,999.9,0.1,0.0),("speed","Speed",0.25,10.0,0.25,1.0)] {self.add_field(key,label,FieldType::Number{min,max,step},false,json!(default),y)?;y+=44;}
+        for (key,label,min,max,step,default) in [("video-zoom","Zoom",-3.0,3.0,0.05,0.0),("contrast","Contrast",-100.0,100.0,1.0,0.0),("brightness","Brightness",-100.0,100.0,1.0,0.0),("gamma","Gamma",-100.0,100.0,1.0,0.0),("saturation","Saturation",-100.0,100.0,1.0,0.0),("hue","Hue",-100.0,100.0,1.0,0.0),("sub-delay","Subtitle Delay",-999.9,999.9,0.1,0.0),("audio-delay","Audio Delay",-999.9,999.9,0.1,0.0),("speed","Playback Speed",0.25,10.0,0.25,1.0)] {self.add_field(key,label,FieldType::Number{min,max,step},false,json!(default),y)?;y+=44;}
         self.content_height=y+16;Ok(())
     }
     unsafe fn refresh_playlist(&mut self) {
+        if self.drag.as_ref().is_some_and(|d|d.active){return;}
         let selected=self.selected().and_then(|n|self.playlist.get(n)).and_then(|r|r.id);
         let query=normalized(self.text(SEARCH).trim());
         let playlist=self.value("playlist");let pos=numeric(&self.value("playlist-pos"),-1.0) as i64;
@@ -335,11 +348,11 @@ impl Dialog {
         }).collect();
         let h=self.item(LIST);SendMessageW(h,WM_SETREDRAW,0,0);SendMessageW(h,LB_RESETCONTENT,0,0);self.rows.clear();
         let mut select=None;
-        for (i,row) in self.playlist.iter().enumerate() {if !normalized(&row.title).contains(&query) {continue;}if selected.is_some()&&selected==row.id {select=Some(self.rows.len());}let label=format!("{}{}",if row.playing {"▶  "}else{"     "},row.title);SendMessageW(h,LB_ADDSTRING,0,wide(&label).as_ptr() as isize);self.rows.push(Some(i));}
+        for (i,row) in self.playlist.iter().enumerate() {if !normalized(&row.title).contains(&query) {continue;}if selected.is_some()&&selected==row.id {select=Some(self.rows.len());}let label=row.title.clone();SendMessageW(h,LB_ADDSTRING,0,wide(&label).as_ptr() as isize);self.rows.push(Some(i));}
         if let Some(n)=select {SendMessageW(h,LB_SETCURSEL,n,0);}SendMessageW(h,WM_SETREDRAW,1,0);InvalidateRect(h,null(),1);
         SendMessageW(h,LB_SETHORIZONTALEXTENT,1400*self.dpi as usize/96,0);
-        self.status(&if self.rows.is_empty() {tr("No Results Found")}else{format!("{} {}",self.rows.len(),tr(if self.rows.len()==1 {"item"}else{"items"}))});
-        EnableWindow(self.item(EXPORT),(!self.playlist.is_empty()) as i32);self.selection_changed();
+        self.status(&if self.rows.is_empty() {tr("No Results Found")}else{format!("{} {}",self.rows.len(),crate::i18n::plural("item","items",self.rows.len() as u32))});
+        EnableWindow(self.item(EXPORT),(!self.playlist.is_empty()) as i32);self.empty_state();self.selection_changed();
     }
     unsafe fn selected(&self)->Option<usize> {let n=SendMessageW(self.item(LIST),LB_GETCURSEL,0,0);if n<0 {None}else{self.rows.get(n as usize).copied().flatten()}}
     unsafe fn selection_changed(&self) {
@@ -360,16 +373,17 @@ impl Dialog {
         for (n,e) in self.history.iter().enumerate().take(if self.all {usize::MAX}else{100}) {
             if let Some(date)=glib::DateTime::from_unix_utc(e.time.floor() as i64).ok().and_then(|d|d.add_seconds(offset as f64).ok()) {let day=date.format("%Y-%m-%d").map(|s|s.to_string()).unwrap_or_default();let label=date.format("%x").map(|s|s.to_string()).unwrap_or_default();groups.entry(day).or_insert_with(||(label,Vec::new())).1.push(n);}
         }
-        for (_, (day,items)) in groups.into_iter().rev() {SendMessageW(h,LB_ADDSTRING,0,wide(&format!("— {day} —")).as_ptr() as isize);self.rows.push(None);for n in items {SendMessageW(h,LB_ADDSTRING,0,wide(&self.history[n].display_title()).as_ptr() as isize);self.rows.push(Some(n));}}
+        for (_, (day,items)) in groups.into_iter().rev() {SendMessageW(h,LB_ADDSTRING,0,wide(&day).as_ptr() as isize);self.rows.push(None);for n in items {SendMessageW(h,LB_ADDSTRING,0,wide(&self.history[n].display_title()).as_ptr() as isize);self.rows.push(Some(n));}}
         SendMessageW(h,WM_SETREDRAW,1,0);InvalidateRect(h,null(),1);SendMessageW(h,LB_SETHORIZONTALEXTENT,1400*self.dpi as usize/96,0);
         EnableWindow(self.item(LIST),1);
-        self.status(&if self.history.is_empty(){tr("No Watch History")}else{format!("{} {}",self.history.len(),tr("items"))});
+        self.status(&if self.history.is_empty(){tr("No Watch History")}else{format!("{} {}",self.history.len(),crate::i18n::plural("item","items",self.history.len() as u32))});
         EnableWindow(self.item(CLEAR),(!self.history.is_empty()) as i32);EnableWindow(self.item(LOAD_ALL),(!self.all&&self.history.len()>100) as i32);
-        self.set_text(LOAD_ALL,&if !self.all&&self.history.len()>100 {format!("{} (+{})",tr("Load All"),self.history.len()-100)}else{tr("Load All")});self.selection_changed();
+        self.set_text(LOAD_ALL,&if !self.all&&self.history.len()>100 {format!("{} (+{})",tr("Load All"),self.history.len()-100)}else{tr("Load All")});self.empty_state();self.selection_changed();
     }
     unsafe fn handle(&mut self,event:Event) {
         match event {
-            Event::UrlDialog=>{},
+            Event::UrlDialog|Event::AddMenu=>{},
+            Event::Pointer(msg,x,y)=>self.list_pointer(msg,x,y),Event::Context(_,_)=>{},
             Event::Close=>self.closed=true,Event::Resize=>self.layout(),
             Event::Scroll(code)=> {let mut info:SCROLLINFO=zeroed();info.cbSize=size_of::<SCROLLINFO>() as u32;info.fMask=SIF_ALL;GetScrollInfo(self.hwnd,SB_VERT,&mut info);let page=info.nPage as i32;self.scroll=match code as i32 {SB_LINEUP=>self.scroll-44,SB_LINEDOWN=>self.scroll+44,SB_PAGEUP=>self.scroll-page,SB_PAGEDOWN=>self.scroll+page,SB_THUMBTRACK|SB_THUMBPOSITION=>info.nTrackPos,SB_TOP=>0,SB_BOTTOM=>self.content_height,_=>self.scroll};self.layout();}
             Event::Wheel(delta)=> {self.scroll-=delta as i32*132/120;self.layout();}
@@ -381,13 +395,15 @@ impl Dialog {
             Event::Command(id,notification)=>self.on_command(id,notification),
         }
     }
-    fn open_live(&self,paths:&[String],append:bool) {for (n,path) in paths.iter().enumerate() {self.command(&["loadfile",path,if append||n>0 {"append"}else{"replace"}]);}if !append&&!paths.is_empty() {self.command(&["set","pause","no"]);}}
+    fn open_live(&self,paths:&[String],append:bool) {for (n,path) in paths.iter().enumerate() {self.command(&["loadfile",path,if append||n>0 {"append-play"}else{"replace"}]);}}
     unsafe fn on_command(&mut self,id:usize,notification:u16) {
         if !self.ready {return;}
-        if id>=FIRST_FIELD&&id<FIRST_FIELD+self.fields.len() {let n=id-FIRST_FIELD;let field=self.fields[n].clone();if (matches!(field.kind,FieldType::Bool)&&notification==BN_CLICKED as u16)||(matches!(field.kind,FieldType::Choice(_))&&notification==CBN_SELCHANGE as u16)||(!matches!(field.kind,FieldType::Bool|FieldType::Choice(_))&&notification==EN_KILLFOCUS as u16) {self.commit_field(n);}return;}
-        for (base,op) in [(RESET_FIELD,0),(MINUS_FIELD,-1),(PLUS_FIELD,1),(PICK_FIELD,2)] {if id>=base&&id<base+self.fields.len() {let n=id-base;if op==0 {let value=self.fields[n].default.clone();self.write_field(n,value);}else if op==2 {self.choose(n);}else if let FieldType::Number{min,max,step}=self.fields[n].kind {let old=self.text(FIRST_FIELD+n).parse::<f64>().unwrap_or(numeric(&self.fields[n].value,0.0));let next=((old+step*op as f64).clamp(min,max)*10000.0).round()/10000.0;self.write_field(n,json!(next));}return;}}
+        if id>=FIRST_FIELD&&id<FIRST_FIELD+self.fields.len() {let n=id-FIRST_FIELD;let field=self.fields[n].clone();if (matches!(field.kind,FieldType::Bool)&&notification==BN_CLICKED as u16) {let next=!self.fields[n].value.as_bool().unwrap_or(false);self.write_field(n,json!(next));return;}if (matches!(field.kind,FieldType::Choice(_))&&notification==CBN_SELCHANGE as u16)||(!matches!(field.kind,FieldType::Bool|FieldType::Choice(_))&&notification==EN_KILLFOCUS as u16) {self.commit_field(n);}return;}
+        for (base,op) in [(RESET_FIELD,0),(MINUS_FIELD,-1),(PLUS_FIELD,1),(PICK_FIELD,2)] {if id>=base&&id<base+self.fields.len() {let n=id-base;if op==0 {let value=self.fields[n].default.clone();self.write_field(n,value);}else if op==2 {}else if let FieldType::Number{min,max,step}=self.fields[n].kind {let old=self.text(FIRST_FIELD+n).parse::<f64>().unwrap_or(numeric(&self.fields[n].value,0.0));let next=((old+step*op as f64).clamp(min,max)*10000.0).round()/10000.0;self.write_field(n,json!(next));}return;}}
         match id {
             CLOSE=> {for n in 0..self.fields.len() {if !matches!(self.fields[n].kind,FieldType::Bool|FieldType::Choice(_)) {self.commit_field(n);}}self.closed=true;}
+            HEADER_ADD=>self.events.borrow_mut().push_back(Event::AddMenu),
+            HEADER_SEARCH=>{self.search_open=!self.search_open;if !self.search_open{self.set_text(SEARCH,"");self.refresh_playlist();}self.layout();if self.search_open{SetFocus(self.item(SEARCH));}},
             SEARCH if notification==EN_CHANGE as u16=>self.refresh_playlist(),
             URL if notification==EN_CHANGE as u16=>{EnableWindow(self.item(ACCEPT),(!self.text(URL).trim().is_empty()) as i32);}
             ACCEPT if matches!(self.kind,Kind::Url{..})=> {let text=self.text(URL).trim().to_owned();if !text.is_empty() {if let Kind::Url{append}=self.kind {self.actions.push(Action::Open(vec![text],append));self.closed=true;}}}
@@ -395,12 +411,9 @@ impl Dialog {
             LIST if notification==LBN_DBLCLK as u16=>self.play(),PLAY=>self.play(),
             REMOVE=>self.remove(),UP|DOWN=>self.reorder(id==DOWN),
             LOCATION=> {if let Some(n)=self.selected() {let path=if matches!(self.kind,Kind::Playlist) {self.playlist.get(n).map(|r|r.path.clone())}else{self.history.get(n).map(|r|r.path.clone())};if let Some(path)=path {self.actions.push(Action::OpenLocation(path));self.closed=true;}}}
-            EXPORT=>if let Some(path)=save_path(self.hwnd) {self.actions.push(Action::SavePlaylist(path));self.status(&tr("Playlist will be saved when this dialog closes"));},
-            LOAD_ALL=> {self.all=true;self.populate_history();}
-            CLEAR=>if MessageBoxW(self.hwnd,wide(&tr("This will permanently remove all watch history.")).as_ptr(),wide(&tr("Clear Watch History?")).as_ptr(),MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)==IDYES {self.actions.push(Action::ClearHistory);self.history.clear();self.populate_history();},
-            ADD_FILES=> {if let Some(paths)=open_files(self.hwnd) {self.open_live(&paths,true);}}
-            ADD_FOLDER=>if let Some(path)=choose_folder(self.hwnd) {self.open_live(&[path],true);},
+            EXPORT|CLEAR|ADD_FILES|ADD_FOLDER=>{},
             ADD_URL=>self.events.borrow_mut().push_back(Event::UrlDialog),
+            LOAD_ALL=> {self.all=true;self.populate_history();self.layout();}
             CONFIG=>match std::fs::create_dir_all(&self.snapshot.config_dir) {Ok(())=>{let path=wide(&self.snapshot.config_dir.to_string_lossy());let result=ShellExecuteW(self.hwnd,wide("open").as_ptr(),path.as_ptr(),null(),null(),SW_SHOWNORMAL);if result as isize<=32 {self.status(&tr("Could not open config folder"));}},Err(e)=>self.status(&e.to_string())},
             WEBSITE=> {ShellExecuteW(self.hwnd,wide("open").as_ptr(),wide("https://github.com/kebestzy/Cine").as_ptr(),null(),null(),SW_SHOWNORMAL);}
             125|126=> {let key=if id==125 {"subtitle-color"}else{"subtitle-font"};if let Some(n)=self.fields.iter().position(|f|f.key==key) {self.write_field(n,self.fields[n].default.clone());}}
@@ -415,7 +428,7 @@ impl Dialog {
     unsafe fn commit_field(&mut self,n:usize) {
         let f=self.fields[n].clone();let id=FIRST_FIELD+n;
         let value=match f.kind {
-            FieldType::Bool=>json!(SendMessageW(self.item(id),BM_GETCHECK,0,0)==BST_CHECKED as isize),
+            FieldType::Bool=>f.value.clone(),
             FieldType::Choice(_)=> {let selected=SendMessageW(self.item(id),CB_GETCURSEL,0,0).max(0) as usize;if f.key=="loop-state" {json!(["off","playlist","file"].get(selected).unwrap_or(&"off"))}else if f.key=="video-aspect-override" {json!(RATIO_VALUES.get(selected).copied().unwrap_or(-1.0))}else if f.key=="video-crop" {if selected==0 {json!("")}else {let params=self.value("video-params");let w=numeric(&self.value("video-params/w"),numeric(&params["w"],0.0));let h=numeric(&self.value("video-params/h"),numeric(&params["h"],0.0));if w<=0.0||h<=0.0 {self.status(&tr("Crop is available after a video has loaded"));self.refresh_field(n);return;}let ratio=RATIO_VALUES.get(selected).copied().unwrap_or(1.0);let (w,h)=if w/h>ratio {((h*ratio).floor(),h)}else{(w,(w/ratio).floor())};json!(format!("{}x{}",w.max(1.0) as u32,h.max(1.0) as u32))}}else{json!(selected)}},
             FieldType::Number{min,max,..}=>match self.text(id).trim().parse::<f64>() {Ok(v) if v.is_finite()&&(min..=max).contains(&v)=>if f.key=="volume" {json!(v.round() as i32)}else{json!(v)},_=>{self.status(&format!("{}: {}–{}",tr("Enter a number in the range"),min,max));self.refresh_field(n);return;}},
             FieldType::Color=> {let text=self.text(id).trim().to_owned();if parse_color(&text).is_none() {self.status(&tr("Enter a color as #RRGGBB or #AARRGGBB"));self.refresh_field(n);return;}json!(text)},
@@ -424,7 +437,7 @@ impl Dialog {
         if value!=f.value {self.write_field(n,value);}
     }
     unsafe fn refresh_field(&self,n:usize) {let f=&self.fields[n];let h=self.item(FIRST_FIELD+n);match &f.kind {FieldType::Bool=>{SendMessageW(h,BM_SETCHECK,if f.value.as_bool().unwrap_or(false){BST_CHECKED as usize}else{BST_UNCHECKED as usize},0);},FieldType::Choice(_)=>{let selected=if f.key=="loop-state" {match f.value.as_str().unwrap_or("off") {"playlist"=>1,"file"=>2,_=>0}}else if f.key=="video-aspect-override" {RATIO_VALUES.iter().position(|r|(*r-numeric(&f.value,-1.0)).abs()<0.001).unwrap_or(0)}else if f.key=="video-crop" {f.value.as_str().and_then(|s|s.split_once('x')).and_then(|(w,h)|Some(w.parse::<f64>().ok()?/h.parse::<f64>().ok()?)).and_then(|r|RATIO_VALUES.iter().position(|v|(*v-r).abs()<0.01)).unwrap_or(0)}else{f.value.as_u64().unwrap_or(0) as usize};SendMessageW(h,CB_SETCURSEL,selected,0);},_=>self.set_text(FIRST_FIELD+n,&f.value.as_str().map(str::to_owned).unwrap_or_else(||f.value.to_string()))}}
-    unsafe fn write_field(&mut self,n:usize,value:Value) {let key=self.fields[n].key;self.fields[n].value=value.clone();self.refresh_field(n);if self.fields[n].setting {self.actions.push(Action::Setting(key.into(),value.clone()));self.apply_setting(key,&value);}else {let text=if key=="video-aspect-override"&&numeric(&value,-1.0)<0.0 {"no".into()}else{value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())};self.set(key,&text);}self.status("");}
+    unsafe fn write_field(&mut self,n:usize,value:Value) {let key=self.fields[n].key;self.fields[n].value=value.clone();self.refresh_field(n);if self.fields[n].setting {self.actions.push(Action::Setting(key.into(),value.clone()));self.apply_setting(key,&value);}else {let text=if key=="video-aspect-override"&&numeric(&value,-1.0)<0.0 {"no".into()}else{value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())};self.set(key,&text);}self.status("");self.sync_resets();InvalidateRect(self.hwnd,null(),0);}
     fn apply_setting(&mut self,key:&str,v:&Value) {
         let text=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());let enabled=v.as_bool().unwrap_or(false);
         match key {
