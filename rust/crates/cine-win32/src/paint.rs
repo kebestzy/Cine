@@ -9,8 +9,9 @@
 //! `active` means checked/open, not pointer hover. The caller invalidates the
 //! button on pointer enter/leave, focus, and checked-state changes.
 //!
-//! GDI paints opaque dark backing pixels. Layered-window opacity belongs to
-//! the parent; this is not per-pixel compositing of GTK gradients over D3D11.
+//! GDI paints keyed backing pixels for the header/control popups. Their parent
+//! color key reveals the separate per-pixel gradient in scrim.rs above D3D11.
+//! Other surfaces keep opaque backing; no video pixels enter this painter.
 
 use std::{collections::HashMap, ffi::c_void, marker::PhantomData, os::windows::ffi::OsStrExt,
     path::{Path, PathBuf}, ptr::null_mut, rc::Rc};
@@ -31,8 +32,8 @@ const TBM_GETRANGEMAX_: u32 = WM_USER + 2;
 const TBM_GETTHUMBRECT_: u32 = WM_USER + 25;
 const TBM_GETCHANNELRECT_: u32 = WM_USER + 26;
 
-/// A popup/dialog surface uses Cine's popover color; the other surfaces use
-/// the window's near-black backing (the parent supplies overlay opacity).
+/// A popup/dialog surface uses Cine's popover color. Other surfaces use
+/// the near-black backing, keyed transparent for header and control popups.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Surface { Header, Controls, Start, Dialog }
 

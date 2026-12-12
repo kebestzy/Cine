@@ -8,7 +8,7 @@ Visual authority: current `src/window.blp`, `style.css`, `playlist.blp`, `histor
 
 | Area | Required native behavior | Status |
 |---|---|---|
-| Video | D3D11 host, hwdec auto, cache 32/16 MiB, safe shutdown | validated experiment |
+| Video | D3D11 host, hwdec auto, cache 32/16 MiB, safe shutdown | built draft fe0f5fc playback and drain validated |
 | Main surface | 800x600 logical default, 332x187 minimum, original icons, black palette, custom header, responsive controls, idle page, time/seek, states | implementing |
 | Menus | Open/Add file/folder/URL, add subtitle/audio; app/session menu, tracks, chapters, context | implementing |
 | Playlist | search, active row, play, remove, reorder, location, M3U8 export/drop | implementing |
@@ -20,7 +20,7 @@ Visual authority: current `src/window.blp`, `style.css`, `playlist.blp`, `histor
 | Other playback | screenshots, URL/yt-dlp, multiwindow, inhibit, audio-only/loading/feedback | implementing |
 | Preview | local second paused D3D11 core, latest seek, timestamp/chapter, idle release | implementing |
 | Languages | existing translation catalogs and RTL layout | implementing |
-| Distribution | self-contained ZIP + installer, original assets/licenses, Unicode clean-PATH relocation | implementing |
+| Distribution | self-contained ZIP + installer, original assets/licenses, Unicode clean-PATH relocation | fe0f5fc ZIP/installer hashes, relocation, install/uninstall validated |
 | Acceptance | same-media RAM, built screenshots, narrow/wide/DPI, dialogs and persistence regression | pending |
 
 ## Shared implementation rules
@@ -30,6 +30,21 @@ The native UI does not load GTK/Adwaita. Software control painting must preserve
 ## Settings inventory
 
 `open-new-windows`, `normalize-volume`, `subtitle-font`, `subtitle-scale`, `subtitle-languages`, `audio-languages`, `graphics-offload`, `hwdec`, `save-video-position`, `subtitle-color`, `subtitle-bg`, `subtitle-bg-color`, `volume`, `show-remaining`, `thumbnail-preview`, `save-session`, `is-maximized`, `left-click`, `right-click`, `loop-state`, `auto-window-resize`.
+
+## Built draft evidence (fe0f5fc)
+
+GitHub Actions native run `48947733685`, Rust GTK run `48947733900`, Linux check `48947733776`, and CI `48947733874` all succeeded. Downloaded portable and independent installer passed archive CRC and SHA256 checks. This establishes a runnable parity draft, not visual parity acceptance.
+
+Local evidence is retained outside the repository under `D:/Cine/artifacts/`:
+
+- `native-fe0f5fc-features/result.json`: custom aspect 1.85 survives Options close; live hwdec disable/re-enable retains custom `d3d11va,auto`; user input.conf, bracket speed, Space hold/focus release, screenshots, session export, malformed-history preservation, rapid load history identity/title, drained close passed.
+- `native-fe0f5fc-keyboard/result.json`: volume/Escape, fullscreen restoration including borderless client, host Alt+F4 drain passed.
+- `native-fe0f5fc-instance/result.json`: sandboxed persistent keyfile settings, relative-path forwarding with open-new-windows=false, explicit --new-window, volume restart persistence and window drain passed. Established user settings were not used.
+- `native-fe0f5fc-installer/result.json`: temporary Unicode installation, independent registration/Open With, clean-PATH smoke, uninstall cleanup and retained GTK ProgID passed.
+- `native-fe0f5fc-dialogs/`: seven dialogs kept playback event delivery and restored the owner. URL nonblank automation failed; corrected in the next draft and awaiting runtime rerun.
+- `ram-native-parity-fe0f5fc.json`: playback/hardware decode/pause/seek/drag/volume/fullscreen/resize passed; overlay restoration after minimize failed. Memory samples used 800x450 after startup auto-resize, so the 98.4 MiB private result is not a matched 900x600 comparison.
+
+Actual screenshots exposed an opaque title label, inconsistent font/backgrounds, duplicate standard dialog captions, white native combo fields, oversized dialogs, and opaque video controls. These remain acceptance issues until the corrected build is captured and compared. Gradients, detailed GTK sheet/widget appearance, alpha color picking, RTL/mixed DPI and accessibility also require built acceptance. An earlier successful minimal-native benchmark is not a full-player guarantee.
 
 ## Source discrepancies to track
 
