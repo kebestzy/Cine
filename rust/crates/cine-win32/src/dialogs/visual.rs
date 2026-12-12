@@ -3,6 +3,14 @@
 //! subclasses are queued: no modal menu/picker runs while Dialog is borrowed.
 use super::*;
 
+/// The fixed header is an opaque sibling above scrolling controls. Let hit
+/// testing reach the dialog so its caption dragging/resizing still works.
+pub(super) unsafe extern "system" fn header_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_id:usize,_data:usize)->LRESULT {
+    if msg==WM_NCHITTEST {return HTTRANSPARENT as isize;}
+    if msg==WM_NCDESTROY {RemoveWindowSubclass(hwnd,Some(header_proc),4);}
+    DefSubclassProc(hwnd,msg,wp,lp)
+}
+
 /// WM_SETTEXT on a single-line EDIT need not emit EN_CHANGE. Read the real
 /// HWND text after default processing as well as on normal user notifications.
 /// This path holds no Dialog borrow and is safe for synchronous automation.
@@ -180,7 +188,8 @@ impl Dialog {
         for c in &self.controls{
             let mut x=c.x;let mut y=if c.bottom{ch-46}else{self.reflow_y(c.y)-self.scroll};let mut w=if c.stretch{(cw-x-24).max(80)}else{c.w};let mut h=c.h;
             if c.id==CLOSE{x=cw-48;y=9;w=34;h=34;}
-            if matches!(self.kind,Kind::About|Kind::Shortcuts)&&c.id!=CLOSE{y+=48;}
+            if c.id==HEADER_SURFACE{x=0;y=0;w=cw;h=52;}
+            if matches!(self.kind,Kind::About|Kind::Shortcuts)&&!matches!(c.id,CLOSE|HEADER_SURFACE){y+=48;}
             if matches!(self.kind,Kind::Url{..})&&c.id==URL{w=cw-36;}
             if c.id==RESET_ALL{x=18;w=cw-36;}
             if c.id==CONFIG{x=24;w=cw-48;}
@@ -211,14 +220,18 @@ impl Dialog {
             // Keep tab stops alive, but put fully clipped children above the
             // client boundary. Empty window regions alone still leave visible
             // control pixels on the tested Windows/DWM path.
-            let physical_y=if c.id!=CLOSE&&y+h<=52 {-h-2}else{y};
+            let physical_y=if !matches!(c.id,CLOSE|HEADER_SURFACE)&&y+h<=52 {-h-2}else{y};
             MoveWindow(c.hwnd,scale(x),scale(physical_y),scale(w.max(1)),scale(h),0);
             // Child windows otherwise paint over the fixed header when scrolled.
             // A region clips pixels while retaining visible/tab-stop semantics.
             let clip=CreateRectRgn(0,scale((52-y).clamp(0,h.max(0))),scale(w.max(1)),scale(h));
-            if SetWindowRgn(c.hwnd,if c.id==CLOSE{null_mut()}else{clip},1)==0 || c.id==CLOSE {DeleteObject(clip);}
+            if SetWindowRgn(c.hwnd,if matches!(c.id,CLOSE|HEADER_SURFACE){null_mut()}else{clip},1)==0 || matches!(c.id,CLOSE|HEADER_SURFACE) {DeleteObject(clip);}
             InvalidateRect(c.hwnd,null(),1);
-        }self.sync_resets();
+        }
+        // Sibling clipping provides a hard boundary even for partially visible
+        // controls. The close button remains above the opaque header surface.
+        for id in [HEADER_SURFACE,CLOSE] {let h=self.item(id);if !h.is_null(){SetWindowPos(h,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);InvalidateRect(h,null(),1);}}
+        self.sync_resets();
     }
     pub(super) unsafe fn paint_surface(&mut self){
         let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(self.hwnd,&mut ps);let mut r:RECT=zeroed();GetClientRect(self.hwnd,&mut r);
@@ -231,12 +244,16 @@ impl Dialog {
             for y in rows {if self.groups.iter().any(|(top,bottom)|y>*top&&y<*bottom){let y=px(self.reflow_y(y)-self.scroll)-1;MoveToEx(dc,px(32),y,null_mut());LineTo(dc,r.right-px(32),y);}}
             SelectObject(dc,old);DeleteObject(pen);
         }
-        let header=RECT{left:0,top:0,right:r.right,bottom:px(52)};FillRect(dc,&header,self.brush);
-        let title=self.kind.title();
-        if let Some(p)=&mut self.painter{let bounds=RECT{left:px(if matches!(self.kind,Kind::Playlist){138}else{64}),right:r.right-px(58),top:px(8),bottom:px(43)};p.text(self.hwnd,dc,&bounds,&tr(title),16,true,true,0xffe5e5e5);}
+        let header=RECT{left:0,top:0,right:r.right,bottom:px(52)};self.paint_header(dc,&header);
         EndPaint(self.hwnd,&ps);
     }
+    unsafe fn paint_header(&mut self,dc:HDC,r:&RECT){
+        FillRect(dc,r,self.brush);let px=|n:i32|n*self.dpi/96;
+        let title=self.kind.title();
+        if let Some(p)=&mut self.painter{let bounds=RECT{left:px(if matches!(self.kind,Kind::Playlist){138}else{64}),right:r.right-px(58),top:px(8),bottom:px(43)};p.text(self.hwnd,dc,&bounds,&tr(title),16,true,true,0xffe5e5e5);}
+    }
     pub(super) unsafe fn draw_item(&mut self,draw:&DRAWITEMSTRUCT)->LRESULT{
+        if draw.CtlID==HEADER_SURFACE as u32 {self.paint_header(draw.hDC,&draw.rcItem);return 1;}
         if draw.CtlType==ODT_COMBOBOX {
             let dc=draw.hDC;let saved=SaveDC(dc);let selected=draw.itemState&ODS_SELECTED!=0;
             let brush=CreateSolidBrush(if selected{0x0046464c}else{FIELD_BG});FillRect(dc,&draw.rcItem,brush);DeleteObject(brush);

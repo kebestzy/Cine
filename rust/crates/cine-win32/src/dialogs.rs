@@ -42,6 +42,7 @@ const LIST: usize = 100;
 const HEADER_ADD: usize = 90;
 const HEADER_SEARCH: usize = 91;
 const EMPTY: usize = 92;
+const HEADER_SURFACE: usize = 93;
 const FIELD_LABEL: usize = 6000;
 const FIELD_HELP: usize = 7000;
 const SEARCH: usize = 101;
@@ -275,7 +276,7 @@ impl Dialog {
     fn item(&self,id:usize)->HWND {self.controls.iter().find(|c|c.id==id).map(|c|c.hwnd).unwrap_or(null_mut())}
     unsafe fn control(&mut self,class:&str,text:&str,id:usize,style:u32,x:i32,y:i32,w:i32,h:i32,stretch:bool)->Result<HWND,String> {
         let child_ex=if class=="EDIT"{WS_EX_CLIENTEDGE|if id==URL{WS_EX_NOINHERITLAYOUT}else{0}}else{0};
-        let hwnd=CreateWindowExW(child_ex,wide(class).as_ptr(),wide(&tr(text)).as_ptr(),WS_CHILD|WS_VISIBLE|style,x,y,w,h,self.hwnd,id as HMENU,GetModuleHandleW(null()),null());
+        let hwnd=CreateWindowExW(child_ex,wide(class).as_ptr(),wide(&tr(text)).as_ptr(),WS_CHILD|WS_VISIBLE|WS_CLIPSIBLINGS|style,x,y,w,h,self.hwnd,id as HMENU,GetModuleHandleW(null()),null());
         if hwnd.is_null() {return Err(format!("Could not create {}: {}",text,GetLastError()));}
         SendMessageW(hwnd,WM_SETFONT,self.font as usize,0);
         if matches!(self.kind,Kind::Preferences) && class=="STATIC" && id>=FIELD_LABEL {SetPropW(hwnd,wide("Cine.Dialog.Card").as_ptr(),1usize as HANDLE);}
@@ -336,6 +337,10 @@ impl Dialog {
         }
         self.control("STATIC","",STATUS,0,18,self.content_height,672,36,true)?;
         self.content_height+=48;
+        if !matches!(self.kind,Kind::Playlist|Kind::History) {
+            let header=self.control("STATIC","",HEADER_SURFACE,SS_OWNERDRAW as u32,0,0,1,52,true)?;
+            SetWindowSubclass(header,Some(visual::header_proc),4,0);
+        }
         self.button(if matches!(self.kind,Kind::Url{..}) {"Cancel"}else{"Close"},CLOSE,18,0,100)?;
         if let Some(c)=self.controls.last_mut() {c.bottom=!matches!(self.kind,Kind::Playlist|Kind::History);}
         if matches!(self.kind,Kind::History) {self.status(&tr("Loading…"));}else if matches!(self.kind,Kind::Playlist) {self.refresh_playlist();}

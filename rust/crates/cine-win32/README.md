@@ -13,10 +13,13 @@ No local development toolchain is required to use the package.
 
 The current implementation includes custom Cine header and playback controls,
 a volume popover, playlist search/reorder/export, history, preferences, playback
-options, tracks/chapters, URL opening, shortcuts, session/config compatibility,
-local seek previews, playback feedback, and gettext/RTL support. These features
-are integration drafts pending built screenshot and behavior acceptance; native
-Windows menus and dialogs still differ visually from GTK.
+options, tracks/chapters/editions, URL opening, shortcuts, session/config compatibility,
+local seek previews, playback feedback, and gettext/RTL support. Built revision
+`8ed5403` passed 155 functional checks, four language cases, matched-media playback
+and memory checks, and complete portable/installer verification. Later dialog
+refinements have separate acceptance results in the parity report. Detailed GTK
+visual, motion, mixed-DPI and accessibility acceptance remains incomplete;
+native Windows menus and pickers still differ visually from GTK.
 
 Run `Cine-Native.exe [media ...]`. Development runs use an explicit in-memory
 GSettings backend and a separate temporary file profile by default. Use
