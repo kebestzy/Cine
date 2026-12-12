@@ -77,6 +77,16 @@ The first built dark-menu run (`545bb43`) crashed during item drawing. A direct 
 - `native-eb7031f-settings/result.json`: 12 checks passed for loudness normalization, alpha subtitle color, font/scale, complete background/outline state, preferred languages, preserved Graphics Offload value, remaining-time preference and shutdown.
 - `native-eb7031f-history-regression/result.json` reproduced a covered Load All button and reappearing suppressed duplicate. Source follow-up reserves a footer, hides the list behind its empty/loading state, and removes earlier same-day/path records through the serialized shared writer. Its insertion-order boundary preserves subsequent appends, other days, unrelated and malformed bytes; a core regression covers those guarantees. This follow-up awaits a built run.
 
+- `native-eb7031f-playlist/result.json`: all nine search, stable duplicate identity, reorder, drag, live update, play/remove and shutdown checks passed.
+- `native-a0a163d-history/result.json`: all six checks passed, including mouse activation of Load All and suppressed duplicates remaining removed after reopening; malformed bytes survived.
+- `native-a0a163d-menus/result.json`: all nine checks passed for native strings/shortcuts, playback advancement and title delivery during tracking, popup lifetime, keyboard Preferences, selected audio, nested Add/cancel and drained close. The test now checks actual IPC and owner title delivery: periodic playback reports are intentionally skipped while a modal is active.
+- `native-a0a163d-dialogs/result.json`: all 19 checks passed. Each modal received a distinct live volume change from mpv, confirming UI event delivery independently of log frequency; Unicode and blank URL validation passed.
+- `ram-native-a0a163d-360p-fixed900.json`: all playback/window/input/drain checks passed at 900x600; final-five median 99.4 MiB Private Bytes / 108.1 MiB Working Set, hardware decoder `d3d11va`. This covers the 360p fixture only.
+
+## Track, edition and URL follow-up
+
+Source comparison against Python GTK found subtitle selection retaining hidden subtitles, URL input forwarding bare hostnames as local filenames, and missing multi-edition MKV selection. The next correction restores subtitle visibility and the external-subtitle reselection workaround, normalizes accepted URL input using mpv's supported protocols while retaining Windows paths, and adds checked edition choices alongside chapters. Add URL also uses its own title/action text. URL normalization has a regression for Unicode, custom protocols, hostname ports, blank input and Windows/UNC paths. These changes need a built runtime test.
+
 ## Source discrepancies to track
 
 GTK GraphicsOffload currently has no widget to affect; preserve its value. GTK edition/chapter selection callbacks and some shortcut help actions have gaps. Native should expose useful effective state rather than copy dormant callbacks. Actual font metrics, mixed DPI, RTL and accessibility need built acceptance; they cannot be certified from source comparison.

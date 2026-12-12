@@ -84,6 +84,18 @@ pub fn update(properties: &HashMap<String, Value>) {
     });
 }
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+fn normalize_url_input(text: &str, protocols: Option<&Value>) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() { return None; }
+    let bytes = text.as_bytes();
+    let windows_absolute = text.starts_with(r"\\") ||
+        (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'));
+    let supported = text.split_once(':').is_some_and(|(scheme, _)| {
+        protocols.and_then(Value::as_array).is_some_and(|list| list.iter().any(|p| p.as_str().is_some_and(|p| p.eq_ignore_ascii_case(scheme)))) ||
+            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "file")
+    });
+    Some(if windows_absolute || PathBuf::from(text).exists() || supported { text.into() } else { format!("https://{text}") })
+}
 fn numeric(v: &Value, default: f64) -> f64 { v.as_f64().or_else(|| v.as_str().and_then(|s|s.parse().ok())).filter(|n|n.is_finite()).unwrap_or(default) }
 fn normalized(s: &str) -> String { glib::normalize(s, glib::NormalizeMode::All).chars().filter(|c| !matches!(*c as u32, 0x0300..=0x036f|0x1ab0..=0x1aff|0x1dc0..=0x1dff)).flat_map(char::to_lowercase).collect() }
 #[derive(Clone)]
@@ -127,7 +139,7 @@ pub unsafe fn show(owner: HWND, kind: Kind, snapshot: &Snapshot) -> Vec<Action> 
     let mut state=Box::new(RefCell::new(Dialog { hwnd:null_mut(),owner,pointer:null(),snapshot:snapshot.clone(),kind,brush,card_brush:CreateSolidBrush(CARD),field_brush:CreateSolidBrush(FIELD_BG),font,controls:Vec::new(),fields:Vec::new(),actions:Vec::new(),events:Rc::new(RefCell::new(VecDeque::new())),scroll:0,content_height:0,dpi,playlist:Vec::new(),rows:Vec::new(),history:Vec::new(),history_rx:None,all:false,closed:false,ready:false,painter:std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.to_path_buf())).and_then(|p|Painter::new(&p).ok()),groups:Vec::new(),reflow:Vec::new(),drag:None,search_open:false }));
     let pointer=&*state as *const RefCell<Dialog>;
     state.get_mut().pointer=pointer;
-    let title=match kind {Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{..}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
+    let title=match kind {Kind::Playlist=>"Playlist",Kind::History=>"Watch History",Kind::Preferences=>"Preferences",Kind::Options=>"Options",Kind::Url{append:true}=>"Add URL",Kind::Url{append:false}=>"Open URL",Kind::Shortcuts=>"Keyboard Shortcuts",Kind::About=>"About Cine"};
     let (width,height)=match kind {Kind::Url{..}=>(514,250),Kind::About=>(514,420),Kind::Playlist=>(610,640),Kind::History=>(514,640),Kind::Shortcuts=>(660,640),Kind::Options=>(430,600),Kind::Preferences=>(514,600)};
     let mut area:RECT=zeroed();
     let monitor=MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST);
@@ -301,7 +313,7 @@ impl Dialog {
                 self.content_height=558;
             }
             Kind::Preferences=>self.preferences()?,Kind::Options=>self.options()?,
-            Kind::Url{..}=> {self.label("URL",18,68,90,24)?;let h=self.control("EDIT","",URL,WS_TABSTOP|ES_AUTOHSCROLL as u32,18,98,672,32,true)?;SendMessageW(h,EM_SETCUEBANNER,0,wide("https://").as_ptr() as isize);self.button("Open",ACCEPT,18,145,100)?;EnableWindow(self.item(ACCEPT),0);self.content_height=190;}
+            Kind::Url{..}=> {self.label("URL",18,68,90,24)?;let h=self.control("EDIT","",URL,WS_TABSTOP|ES_AUTOHSCROLL as u32,18,98,672,32,true)?;SendMessageW(h,EM_SETCUEBANNER,0,wide("https://").as_ptr() as isize);self.button(if matches!(self.kind,Kind::Url{append:true}) {"Add"} else {"Open"},ACCEPT,18,145,100)?;EnableWindow(self.item(ACCEPT),0);self.content_height=190;}
             Kind::Shortcuts=>self.shortcuts()?,
             Kind::About=> {
                 self.label("Cine",24,26,640,36)?;
@@ -475,7 +487,7 @@ self.sync_resets();self.empty_state();
             HEADER_SEARCH=>{self.search_open=!self.search_open;if !self.search_open{self.set_text(SEARCH,"");self.refresh_playlist();}self.layout();if self.search_open{SetFocus(self.item(SEARCH));}},
             SEARCH if notification==EN_CHANGE as u16=>self.refresh_playlist(),
             URL if notification==EN_CHANGE as u16=>visual::sync_url_accept(self.hwnd),
-            ACCEPT if matches!(self.kind,Kind::Url{..})=> {let text=self.text(URL).trim().to_owned();if !text.is_empty() {if let Kind::Url{append}=self.kind {self.actions.push(Action::Open(vec![text],append));self.closed=true;}}}
+            ACCEPT if matches!(self.kind,Kind::Url{..})=> {if let Some(text)=normalize_url_input(&self.text(URL),self.snapshot.properties.get("protocol-list")) {if let Kind::Url{append}=self.kind {self.actions.push(Action::Open(vec![text],append));self.closed=true;}}}
             LIST if notification==LBN_SELCHANGE as u16=>self.selection_changed(),
             LIST if notification==LBN_DBLCLK as u16=>self.play(),PLAY=>self.play(),
             REMOVE=>self.remove(),UP|DOWN=>self.reorder(id==DOWN),
@@ -583,4 +595,22 @@ unsafe extern "system" {
     #[link_name="CoTaskMemFree"] fn free_task_memory(memory:*const c_void);
     #[link_name="CoInitializeEx"] fn initialize_apartment(reserved:*const c_void,flags:u32)->i32;
     #[link_name="CoUninitialize"] fn uninitialize_apartment();
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_url_preserves_protocols_and_paths_and_expands_hostnames() {
+        let protocols = json!(["https", "file", "rtsp", "memory"]);
+        for address in ["https://example.org/映像.mp4", "RTSP://host/video", "memory://test", "file:///C:/映像.mp4", r"C:\映像\movie.mp4", r"\\server\share\movie.mp4"] {
+            assert_eq!(normalize_url_input(address, Some(&protocols)), Some(address.into()));
+        }
+        assert_eq!(normalize_url_input("  example.org/映像.mp4  ", Some(&protocols)), Some("https://example.org/映像.mp4".into()));
+        assert_eq!(normalize_url_input("example.org:8080/video", Some(&protocols)), Some("https://example.org:8080/video".into()));
+        assert_eq!(normalize_url_input("   ", Some(&protocols)), None);
+        let existing = std::env::current_dir().unwrap();
+        assert_eq!(normalize_url_input(&existing.to_string_lossy(), Some(&protocols)), Some(existing.to_string_lossy().into_owned()));
+    }
 }
