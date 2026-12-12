@@ -16,8 +16,10 @@ a volume popover, playlist search/reorder/export, history, preferences, playback
 options, tracks/chapters/editions, URL opening, shortcuts, session/config compatibility,
 local seek previews, playback feedback, and gettext/RTL support. Built revision
 `8ed5403` passed 155 functional checks, four language cases, matched-media playback
-and memory checks, and complete portable/installer verification. Later dialog
-refinements have separate acceptance results in the parity report. Detailed GTK
+and memory checks, and complete portable/installer verification. Dialog revision
+`7398d77` passed 80 focused visual/input/functional checks, four language cases,
+and complete portable/installer verification; the report records evidence and
+scope for both revisions. Detailed GTK
 visual, motion, mixed-DPI and accessibility acceptance remains incomplete;
 native Windows menus and pickers still differ visually from GTK.
 

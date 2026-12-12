@@ -4,16 +4,25 @@ User request: preserve Cine GTK appearance and behavior in the Windows native D3
 
 Visual authority: current `src/window.blp`, `style.css`, `playlist.blp`, `history.blp`, `preferences.blp`, `options.blp`, `shortcuts-dialog.blp`, and live GTK captures. Older repository screenshots are secondary references.
 
-## Tested revision
+## Tested revisions
 
-Code: `8ed540381e848405247307a2243f9fa1eb4e1c8a` (`rust-rewrite`). All four workflows succeeded:
+Latest dialog code: `7398d7797ad7ac0895d9bb366e30865fa9973c56` (`rust-rewrite`). All four workflows succeeded:
+
+- Native/package: https://github.com/kebestzy/Cine/actions/runs/48973313530
+- Rust GTK Windows: https://github.com/kebestzy/Cine/actions/runs/48973313515
+- Rust Linux checks: https://github.com/kebestzy/Cine/actions/runs/48973313517
+- CI: https://github.com/kebestzy/Cine/actions/runs/48973313562
+
+Executable SHA256: `d9458b5b012767124dd0c243f68fbc39b60bcc8c6ea3eef968af91a1ed3bf4b1`. This executable passed **80 focused checks**: 15 visual/input/header checks, 19 dialogs, 12 settings, six color chooser and 28 Options checks, plus four language cases. The visual suite samples 18 line-scroll positions and checks real WindowFromPoint targeting, Tab reveal, caption hit testing, Close reachability, narrow layout and nested chooser return. Normal, scrolled, narrow, Arabic, Options and Add URL captures were inspected. Complete-package acceptance is recorded separately below.
+
+The broader functional and memory baseline is `8ed540381e848405247307a2243f9fa1eb4e1c8a`; all four workflows succeeded:
 
 - Native/package: https://github.com/kebestzy/Cine/actions/runs/48964106618
 - Rust GTK Windows: https://github.com/kebestzy/Cine/actions/runs/48964106514
 - Rust Linux checks: https://github.com/kebestzy/Cine/actions/runs/48964106517
 - CI: https://github.com/kebestzy/Cine/actions/runs/48964106507
 
-The runtime executable SHA256 is `d4db99da6bababac273f615f82f3492a93f4d7730be2c7a2ea19a3d91f4e447d`. The executable in the complete portable package matches it. Iteration runtimes were assembled from a previously verified runtime bundle; full-package verification is tracked separately below.
+The 8ed5403 baseline executable SHA256 is `d4db99da6bababac273f615f82f3492a93f4d7730be2c7a2ea19a3d91f4e447d`. Its complete portable package matches it. The 7398d77 iteration runtime copies the verified base runtime and replaces only the executable; all other 681 files were verified unchanged. Full-package verification is tracked separately below.
 
 ## Acceptance matrix
 
@@ -99,7 +108,17 @@ WM_MOVE now relocates existing surfaces without rebuilding control layout, uncha
 
 ## Complete package verification
 
-Native run `48964106618`, outer artifact size 181,086,954 bytes:
+Latest package: native run `48973313530`, code `7398d77`, outer artifact `16616269365`, size 181,093,861 bytes:
+
+- Outer ZIP SHA256: `49b57618fcf18c5642d5e47dab4e62bdbc3bdc80bacab6bd4b9c803028c08eac` (matches GitHub).
+- Portable ZIP SHA256: `c46a9cfbf7dffda9f3dfcd2534b2284da4840cd7b08edf3ad037c966779d4e77`.
+- Installer SHA256: `bf482a3f5060f910ab2a6d4a0c2a98a7695de1f3b8affed324edb54a9fb65b38`.
+- Outer/inner ZIP CRC, both manifest hashes and all 682 extracted files passed. Packaged EXE SHA256 matches the executable used for the 80 focused checks.
+- Unicode relocation with clean system PATH, all ten installer/uninstaller checks, and all six registry preservation checks passed. GTK registrations, Open With values and user choices were retained. Temporary registrations and installation directories were removed; no Cine test processes remained.
+- Evidence: `native-48973313530-verification-complete.json`, `native-48973313530-unicode-smoke-result.log`, `native-48973313530-installer-validation/result.json`, `native-48973313530-registry-check.json`, `native-48973313530-cleanup.json`.
+- Runtime: `D:/Cine/Cine-Native-48973313530/Cine-Native-Experiment/`. Packages (including the actual portable ZIP): `D:/Cine/artifacts/native-48973313530-packages/`.
+
+Earlier verified baseline, native run `48964106618`, outer artifact size 181,086,954 bytes:
 
 - Outer ZIP SHA256: `6284daa40e2b67569245daa16470f73cc47bbfba736132639ca9ad9eecaeeca7` (matches GitHub).
 - Portable ZIP SHA256: `7e4927b68ba1956086eb2ae8ec6498384f4d3a754b83dfd2c3739dd1e75b82e5`.
@@ -112,11 +131,11 @@ Portable runtime: `D:/Cine/Cine-Native-48964106618/Cine-Native-Experiment/`. Pac
 
 ## Dialog appearance follow-up
 
-Built `20df1d7` (native run `48967217859`) passed compilation/smoke and 19 dialog, 12 settings, six color and 28 Options checks, plus four language cases. The focused pointer test was subsequently corrected to use actual Tab navigation and keep its disposable dialog above unrelated desktop windows: earlier taskbar/Chrome hits were harness conditions, not established application pointer defects. Built `46ada7f` (native run `48968820149`, executable SHA256 `f1f1486211e67274d9d287e946fa612e814ad0cdd82318bd190e1578c27e2f4c`) passes the corrected actual WindowFromPoint swatch check and chooser opening. Ten of eleven visual checks pass, but scrolled Subtitle Color controls still paint across the fixed header. Empty assigned regions were confirmed and a full redraw did not resolve the visible overlap. Evidence: `native-46ada7f-dialog-visual-v5` and `native-46ada7f-dialog-visual-v6`; these are not fully passing results.
+Built `20df1d7` passed compilation/smoke and the 65 focused functional checks plus four language cases. Its early pointer failure used an offscreen/occluded target; after actual Tab navigation and keeping the disposable test dialog above unrelated windows, built `46ada7f` passes actual swatch hit testing and chooser opening. However, fully and partially scrolled controls visibly overlapped its fixed header; confirmed empty assigned regions and forced redraw did not resolve the overlap. Failed evidence remains at `native-46ada7f-dialog-visual-v5`, `native-46ada7f-dialog-visual-v6` and `native-46ada7f-dialog-scroll-regression`.
 
-The next correction parks fully clipped HWNDs above the parent client while retaining visibility/tab stops and their intended logical layout rectangles. Focus reveal uses those intended rectangles so keyboard navigation can scroll back correctly. An extended regression on `46ada7f` also confirms partially clipped help can overlap the header; therefore a fixed opaque owner-drawn header sibling and sibling clipping enforce the body boundary, with Close raised above it and transparent header hit testing preserving caption dragging. These source corrections await built visual/keyboard regressions.
+Built `7398d77` corrects this with an opaque owner-drawn fixed header sibling, sibling clipping, and Close raised above the header. Transparent header hit testing preserves caption dragging. Fully clipped HWNDs are parked above the parent client; their intended logical rectangles let Tab reveal the correct rows. All 15 visual/input checks now pass, including 18 line-scroll positions and returning from the nested alpha chooser. All 65 focused functional checks and four language cases pass on the same executable. Evidence directories are `native-7398d77-{dialog-visual,dialogs,settings,color,options,languages}`.
 
-A bounded comparison of current Blueprint/CSS and built captures identified and corrected four concrete differences: Add URL now shares the actual HWND title mapping with its painted header; Preferences paints row separators and subdued help, centering switches in complete rows; Subtitle Background uses one switch/swatch row while retaining both settings and handlers; dialog button backing follows its actual body/card surface instead of leaving popover-colored rectangles. Options uses the CSS popover surface, and preference card color composites the CSS alpha over the window background. Empty text painting is also skipped before GDI. These source changes need a successful build and focused dialog/settings/color/language acceptance before they are considered validated.
+The verified refinements address four concrete Blueprint/CSS differences: Add URL shares its HWND title mapping with the painted header; Preferences paints row separators and subdued help and centers switches in full rows; Subtitle Background uses one switch/swatch row while retaining both settings/handlers; button backing follows its body/card surface. Options uses the CSS popover surface, preference card color composites the CSS alpha over the background, and empty text is skipped before GDI. These bounded corrections do not establish complete visual parity.
 
 ## Open acceptance work
 
